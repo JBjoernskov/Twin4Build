@@ -581,6 +581,11 @@ def _rewire_pi_loops(
     for cits in pi_cits_list:
         cits.rewire_mode = requested_mode
         cits.playback = False
+    # ... and its command sensor reads the controller's output again, as
+    # before the loop was opened, so a closed loop's computed command is
+    # recorded against the measured one (the modes that open it below move
+    # the sensor back).
+    _close_playback(model, pi_cits_list)
     # A loop whose command hardly moved (std below ``unexcited_std``) has
     # no information for any controller law -- fitted on it, the PI lands
     # wherever the optimizer wanders and, closed on a simulated room
@@ -2677,6 +2682,54 @@ def _pin_frozen_cits_state(
                 pol = getattr(gate, "polarity")
                 if hasattr(pol, "set"):
                     _set_scalar(pol, 1.0)
+
+
+def _close_playback(model, cits_list) -> int:
+    """Undo :func:`_apply_playback`: each command sensor that feeds a CITS's
+    ``actuatorMeasured[a]`` reads ``inputSignal[a]`` again.
+
+    A loop that arrives open (a model built from a playback graph, or reloaded
+    from one) runs its identified law once the rewire resets its flag; without
+    this its command sensor stayed a data leaf on ``actuatorMeasured``, which
+    the controller ignores out of playback, and nothing recorded the computed
+    command.  A sensor that already reads a port is left as it is (a sensor
+    reads one port).  Returns the number of CITS closed.
+    """
+    closed = 0
+    for cits in cits_list:
+        pending = []
+        for cp in list(cits.connects_at):
+            if cp.input_port != "actuatorMeasured":
+                continue
+            for conn in list(cp.connects_system_through):
+                sensor = conn.connects_system
+                if not isinstance(sensor, SensorSystem) or conn.output_port != "measuredValue":
+                    continue
+                idx = cp.input_port_index.get(conn, 0)
+                idx = int(idx.reshape(-1)[0].item()) if hasattr(idx, "reshape") else int(idx or 0)
+                pending.append((sensor, idx))
+        for sensor, idx in pending:
+            if any(cp.input_port == "measuredValue" and cp.connects_system_through for cp in sensor.connects_at):
+                LOGGER.warning(
+                    "[REWIRE] %s: command sensor %s already reads a port; left on actuatorMeasured", cits.id, sensor.id
+                )
+                continue
+            model.remove_connection(
+                sender_component=sensor, receiver_component=cits,
+                output_port="measuredValue", input_port="actuatorMeasured",
+            )
+            model.add_connection(
+                sender_component=cits, receiver_component=sensor,
+                output_port="inputSignal", input_port="measuredValue",
+                output_port_index=idx,
+            )
+        if pending:
+            closed += 1
+            LOGGER.info(
+                "[REWIRE] %s: closed -- %s reads its output again",
+                cits.id, ", ".join(f"{s.uuid or s.id}[{i}]" for s, i in pending),
+            )
+    return closed
 
 
 def _apply_playback(model, cits_list) -> None:
