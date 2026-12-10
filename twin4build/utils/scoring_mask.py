@@ -24,21 +24,24 @@ def to_ns(index) -> np.ndarray:
     return idx.as_unit("ns").asi8
 
 
-def _receivers(component) -> list:
+def _receivers(component, port=None) -> list:
+    """The systems ``component``'s outputs feed (only its output ``port``'s, when given)."""
     return [
         cp.connection_point_of
         for conn in getattr(component, "connected_through", []) or []
+        if port is None or getattr(conn, "output_port", None) == port
         for cp in getattr(conn, "connects_system_at", []) or []
         if getattr(cp, "connection_point_of", None) is not None
     ]
 
 
-def _downstream_scored(model, origin) -> list:
+def _downstream_scored(model, origin, port=None) -> list:
     """The ids of the scored sensors (sensors measuring a model output) the
-    readings of ``origin`` reach through ``model``'s connections."""
+    readings of ``origin`` reach through ``model``'s connections (those of
+    its output ``port`` only, when given: one feed of a multi-output source)."""
     from twin4build.systems.sensor.sensor_system import SensorSystem
 
-    reached, seen, todo = [], {id(origin)}, list(_receivers(origin))
+    reached, seen, todo = [], {id(origin)}, list(_receivers(origin, port))
     while todo:
         c = todo.pop()
         if id(c) in seen:
@@ -65,6 +68,11 @@ def filled_downstream(model) -> dict:
     room, and the site may decide that a filled point of one room weighs on
     that room only.  One with ``fill_recovery_steps`` leaves them unscored
     that many steps after each filled step too.
+
+    A feed of an :class:`OutdoorEnvironmentSystem` whose reader's declared
+    fill gave a value (its ``filled_feeds``) unscores, the same way, every
+    scored sensor that feed reaches (its own connections only: another feed
+    of the same weather reaches what it reaches unfilled).
     """
     from twin4build.systems.sensor.sensor_system import SensorSystem
 
@@ -80,15 +88,33 @@ def filled_downstream(model) -> dict:
         origin = source.components.get((getattr(s, "_source_component_ids", None) or (s.id,))[0])
         if origin is None:
             continue
-        reach = getattr(origin, "fill_reach", None)
-        unscored = _with_recovery(np.asarray(filled, dtype=bool), int(getattr(origin, "fill_recovery_steps", 0) or 0))
-        for rid in _downstream_scored(source, origin):
-            if reach is not None and rid not in reach:
-                continue
-            r = by_origin.get(rid)
-            if r is not None:
-                out[r.id] = unscored | out.get(r.id, False)
+        _unscore(out, source, by_origin, origin, filled)
+    from twin4build.systems.outdoor_environment.outdoor_environment_system import OutdoorEnvironmentSystem
+
+    for c in model.components.values():
+        feeds = getattr(c, "filled_feeds", None)
+        if not isinstance(c, OutdoorEnvironmentSystem) or not feeds:
+            continue
+        origin = source.components.get((getattr(c, "_source_component_ids", None) or (c.id,))[0])
+        if origin is None:
+            continue
+        for feed, filled in feeds.items():
+            if np.asarray(filled).any():
+                _unscore(out, source, by_origin, origin, filled, port=feed)
     return out
+
+
+def _unscore(out: dict, source, by_origin: dict, origin, filled, port=None) -> None:
+    """Add to ``out`` the samples of every scored sensor ``origin`` reaches
+    (through its output ``port`` only, when given) that rest on ``filled``."""
+    reach = getattr(origin, "fill_reach", None)
+    unscored = _with_recovery(np.asarray(filled, dtype=bool), int(getattr(origin, "fill_recovery_steps", 0) or 0))
+    for rid in _downstream_scored(source, origin, port):
+        if reach is not None and rid not in reach:
+            continue
+        r = by_origin.get(rid)
+        if r is not None:
+            out[r.id] = unscored | out.get(r.id, False)
 
 
 def _with_recovery(filled: np.ndarray, steps: int) -> np.ndarray:
