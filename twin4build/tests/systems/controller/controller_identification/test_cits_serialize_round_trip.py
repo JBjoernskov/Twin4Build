@@ -566,6 +566,29 @@ class TestCitsStructureLiterals(unittest.TestCase):
         self.assertEqual(_values(cits.alpha_0), [0.5, 0.5])
         self.assertIn("beta_b_0", cits.config["parameters"])
 
+    def test_a_smaller_structure_leaves_no_candidate_behind(self):
+        """19 Nov 2026: a loop identified with one PI, applied to a controller
+        built with a PI and a "max" candidate, kept the "max" candidate as an
+        owned child; ``initialize`` never set its memory and the multiple-
+        shooting objective stopped on it in ``get_state``."""
+        cits = ControllerIdentificationPISystem(id="cits", n_sensors=1, n_setpoints=1, n_on_off_signals=1)
+        cits.candidate_structure = [
+            {"type": "setpoint", "ref": PID_REF},
+            {"type": "max", "ref": PID_REF},
+        ]
+        self.assertTrue(hasattr(cits, "candidate_0_1") and hasattr(cits, "beta_0_1"))
+        self.assertEqual(cits.state_size(), 4)  # two candidates' integral and last error
+        cits.candidate_structure = {"type": "setpoint", "ref": PID_REF}
+        self.assertEqual(cits.n_candidates, 1)
+        for name in ("candidate_0_1", "beta_0_1", "setpoint_0_1"):
+            self.assertFalse(hasattr(cits, name), name)
+        self.assertNotIn("candidate_0_1", dict(cits.named_children()))
+        end = START + datetime.timedelta(seconds=STEP * 4)
+        cits.initialize(start_time=[START], end_time=[end], step_size=[STEP])
+        self.assertTrue(all(s.get() is not None for s in cits.collect_states()))
+        self.assertEqual(cits.state_size(), 2)
+        self.assertEqual(cits.get_state().shape[-1], 2)
+
     def test_candidate_class_without_an_import_path(self):
         """A class that cannot be imported by name is not serialized (with a
         warning); its entry stands for the candidate declared at that
