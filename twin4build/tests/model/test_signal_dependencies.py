@@ -125,9 +125,13 @@ class TestDamper(DeclarationCase):
         starting = {"damperPosition": s(0.5), "fanSpeed": s(0.05)}
         tied = initialized(tb.DamperSystem(id="tied"))
         untied = initialized(tb.DamperSystem(id="untied", c=-0.5))
-        union = self.assertDeclarations([(tied, [running, starting]), (untied, [running, starting])])
+        closed_flow = initialized(tb.DamperSystem(id="closed_flow", phi0=0.2))
+        union = self.assertDeclarations(
+            [(tied, [running, starting]), (untied, [running, starting]), (closed_flow, [running, starting])]
+        )
         self.assertNotIn("c", sd.derive(tied, [running, starting])[0]["airFlowRate"].parameters)
         self.assertIn("c", union["airFlowRate"].parameters)
+        self.assertIn("phi0", sd.derive(closed_flow, [running, starting])[0]["airFlowRate"].parameters)
 
 
 class TestRoom(DeclarationCase):

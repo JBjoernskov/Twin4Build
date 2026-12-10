@@ -107,6 +107,54 @@ class TestDamperTorchSystem(unittest.TestCase):
         self.assertAlmostEqual(flow(untied, 0.0), 0.0)
         self.assertAlmostEqual(flow(untied, 1.0), 0.5, places=6)
 
+    def test_phi0_is_the_closed_flow_over_nominal(self):
+        """Given ``phi0``, ``c = phi0 nominal - a``: the closed damper passes
+        ``phi0`` times the nominal flow, full opening still gives the nominal
+        flow, a re-estimated ``a`` keeps the closed flow, and a given ``c`` is
+        not used.  Absent, nothing changes."""
+        kw = dict(
+            start_time=[datetime.datetime(2023, 1, 1, 0, 0, 0, tzinfo=tz.UTC)],
+            end_time=[datetime.datetime(2023, 1, 1, 1, 40, 0, tzinfo=tz.UTC)],
+            step_size=[600],
+        )
+        when = datetime.datetime(2023, 1, 1, 0, 0, 0, tzinfo=tz.UTC)
+
+        def flow(damper, position):
+            damper.initialize(**kw)
+            damper.input["damperPosition"].set(torch.tensor([position]), i_t=0)
+            damper.do_step(second_time=0, date_time=when, step_size=600, step_index=0)
+            return damper.output["airFlowRate"].get().item()
+
+        damper = DamperSystem(id="phi0", a=1.0, nominalAirFlowRate=0.5, phi0=0.2)
+        self.assertIn("phi0", [e[1] for e in damper.get_estimable_parameters()])
+        self.assertAlmostEqual(flow(damper, 0.0), 0.1, places=6)  # 0.2 x 0.5
+        self.assertAlmostEqual(flow(damper, 1.0), 0.5, places=6)
+        damper.a = twin4build.utils.types.Parameter(torch.tensor(2.5), requires_grad=False, scaling="log")
+        self.assertAlmostEqual(flow(damper, 0.0), 0.1, places=6)  # the closed flow stays
+        self.assertAlmostEqual(flow(damper, 1.0), 0.5, places=6)
+
+        both = DamperSystem(id="both", a=1.0, nominalAirFlowRate=0.5, c=-0.9, phi0=0.4)
+        self.assertAlmostEqual(flow(both, 0.0), 0.2, places=6)  # phi0 decides, c = 0.2 - 1
+
+        plain = DamperSystem(id="plain", a=1.0, nominalAirFlowRate=0.5)
+        self.assertIsNone(plain.phi0)
+        self.assertNotIn("phi0", [e[1] for e in plain.get_estimable_parameters()])
+        self.assertAlmostEqual(flow(plain, 0.0), 0.0)
+
+    def test_phi0_gives_the_closed_flow_its_own_gradient(self):
+        """The closed flow's gradient is ``nominal`` along ``phi0`` and nothing
+        along ``a``: the pair no longer moves it as a difference."""
+        a = torch.tensor(1.0, requires_grad=True)
+        phi0 = torch.tensor(0.2, requires_grad=True)
+        nominal = torch.tensor(0.5)
+        damper = DamperSystem(id="grad", a=1.0, nominalAirFlowRate=0.5, phi0=0.2)
+        c = damper.derive({"a": a, "phi0": phi0, "nominalAirFlowRate": nominal}, 600.0)["c"]
+        closed = DamperSystem.characteristic(a, nominal, torch.tensor(0.0), c)
+        g_a, g_phi0 = torch.autograd.grad(closed, (a, phi0))
+        self.assertAlmostEqual(closed.item(), 0.1, places=6)
+        self.assertAlmostEqual(g_phi0.item(), 0.5, places=6)
+        self.assertAlmostEqual(g_a.item(), 0.0, places=6)
+
     def test_the_old_tie_raises_with_its_replacement(self):
         """``set_c`` and ``c_tied`` raise instead of doing nothing."""
         damper = DamperSystem(id="old_tie")
