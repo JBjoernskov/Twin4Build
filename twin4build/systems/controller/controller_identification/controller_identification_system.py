@@ -547,7 +547,7 @@ class ControllerIdentificationSystem(core.System, nn.Module):
 
     @on_off_signal_norm_min.setter
     def on_off_signal_norm_min(self, value) -> None:
-        self.__dict__["_on_off_signal_norm_min"] = self._on_off_norm_tensor(value)
+        self.__dict__["_on_off_signal_norm_min"] = self._on_off_bound_in_place("_on_off_signal_norm_min", value)
 
     @property
     def on_off_signal_norm_max(self) -> torch.Tensor:
@@ -560,7 +560,22 @@ class ControllerIdentificationSystem(core.System, nn.Module):
 
     @on_off_signal_norm_max.setter
     def on_off_signal_norm_max(self, value) -> None:
-        self.__dict__["_on_off_signal_norm_max"] = self._on_off_norm_tensor(value)
+        self.__dict__["_on_off_signal_norm_max"] = self._on_off_bound_in_place("_on_off_signal_norm_max", value)
+
+    def _on_off_bound_in_place(self, name: str, value) -> torch.Tensor:
+        """``value`` as the bound (:meth:`_on_off_norm_tensor`); given as values (a list or a number), on the device of
+        the bound it replaces.  A tensor keeps its own device (a batched meta's stack, a deliberate move).
+
+        A load or a rewire writes the bounds back as lists (``System.populate_config``), which became CPU tensors
+        wherever the controller lived; a controller moved to the GPU then held them on the CPU, its copies in other
+        worlds (deep copies, made on the GPU) did not, and the batching of the two failed on ``torch.cat`` (22 Nov
+        2026: a room's four controllers stayed unbatched).  The controller's forward moves them where it needs them,
+        so only the batching noticed."""
+        new = self._on_off_norm_tensor(value)
+        old = self.__dict__.get(name)
+        if not isinstance(value, torch.Tensor) and isinstance(old, torch.Tensor) and new.device != old.device:
+            new = new.to(device=old.device)
+        return new
 
     def _get_n_actuators_from_connections(self) -> int:
         """Detect n_actuators by counting unique output slots used on inputSignal.
