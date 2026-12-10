@@ -603,6 +603,20 @@ class TestGetData(unittest.TestCase):
         with self.assertRaises(ValueError):
             get_data((data, "Test Label"))
 
+    def test_a_one_slot_vector_history_plots_as_its_scalar(self):
+        """A vector port's history (n_t, n_s, n_c, n_v) with one slot reads as the scalar's (n_s, n_t)."""
+        history = torch.arange(12.0).reshape(6, 2, 1, 1)
+        parsed, _, _, _ = get_data(Entry(data=history, label="heatGain"))
+        np.testing.assert_array_equal(parsed, history[:, :, 0, 0].T.numpy())
+
+    def test_a_vector_history_with_several_slots_asks_for_one(self):
+        """Several slots are not summed silently: the caller picks a slot or the sum."""
+        history = torch.zeros(6, 1, 1, 2)
+        with self.assertRaisesRegex(ValueError, "2 slots"):
+            get_data(Entry(data=history, label="heatGain"))
+        parsed, _, _, _ = get_data(Entry(data=history.sum(-1), label="heatGain"))
+        self.assertEqual(parsed.shape, (1, 6))
+
     def test_get_data_with_invalid_type(self):
         """Test get_data with invalid type raises error."""
         # Local application imports

@@ -304,6 +304,16 @@ def get_data(t):
     elif isinstance(data, torch.Tensor):
         data = data.detach().cpu().numpy()
 
+    # A vector port's history() is (n_t, n_s, n_c, n_v). With one slot it plots as the scalar it
+    # stands for; with several the caller picks a slot or sums them.
+    if isinstance(data, np.ndarray) and data.ndim == 4:
+        if data.shape[3] != 1:
+            raise ValueError(
+                f"'{kwargs.get('label')}' is a vector port with {data.shape[3]} slots: "
+                "plot one slot (history(i_v=k)) or their sum (history().sum(-1))"
+            )
+        data = data[:, :, :, 0]
+
     # Handle 3D data - history() returns (n_t, n_s, n_c), need (n_s, n_t) for plotting
     if isinstance(data, np.ndarray) and data.ndim == 3:
         # History format: (n_t, n_s, n_c) - select first component and transpose to (n_s, n_t)
