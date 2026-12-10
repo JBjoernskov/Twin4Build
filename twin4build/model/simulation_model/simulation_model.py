@@ -7,6 +7,8 @@ import itertools
 import json
 import os
 import pickle
+import time
+import uuid
 import warnings
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
 
@@ -175,6 +177,31 @@ def _slot_or_zero(index) -> int:
     if index is None or isinstance(index, slice):
         return 0
     return int(index.item()) if hasattr(index, "item") else int(index)
+
+
+def _write_parameter_file(filename: str, text: str) -> None:
+    """Write a component's parameter file atomically: a temporary file beside it, then ``os.replace``.
+
+    Another process loading the same saved model reads either the old file or the new one, never one truncated by
+    ``open(filename, "w")`` (``json.decoder.JSONDecodeError`` in ``_load_parameters`` when two processes loaded one
+    model at once).  The temporary file is created with mode 0o666 under the umask, as ``open`` creates a file.
+    """
+    temporary = f"{filename}.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp"
+    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(handle, "w") as f:
+            f.write(text)
+        for attempt in range(5):
+            try:
+                os.replace(temporary, filename)
+                return
+            except PermissionError:  # Windows: the target held open by a reader for a moment
+                if attempt == 4:
+                    raise
+                time.sleep(0.2 * (attempt + 1))
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)
 
 
 class SimulationModel:
@@ -2125,8 +2152,7 @@ class SimulationModel:
                 filename=f"{component.id}.json",
             )
             if isfile == False:
-                with open(filename, "w") as f:
-                    json.dump(config_, f, indent=4)
+                _write_parameter_file(filename, json.dumps(config_, indent=4))
             else:
                 with open(filename) as f:
                     saved = f.read()
@@ -2170,8 +2196,7 @@ class SimulationModel:
                 # setup of 2 778 components, through a network file system each write a round trip)
                 merged = json.dumps(config_, indent=4)
                 if merged != saved:
-                    with open(filename, "w") as f:
-                        f.write(merged)
+                    _write_parameter_file(filename, merged)
 
         LOGGER.remove_level()
 
