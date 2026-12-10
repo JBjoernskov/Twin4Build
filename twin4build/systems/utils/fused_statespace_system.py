@@ -124,6 +124,12 @@ def _module_key(component_id: str) -> str:
     return key
 
 
+def _slotless(port) -> bool:
+    """A Vector input no connection fills (``n_v == 0``): the sum of its
+    slots is zero."""
+    return isinstance(port, tps.Vector) and int(getattr(port, "n_v", 0) or 0) == 0
+
+
 class _ConnectionPointView:
     """Receiver-side view of a member's connection point, re-keyed to the
     fused component's namespaced port name.
@@ -256,7 +262,8 @@ class FusedStateSpaceSystem(core.System, nn.Module):
                         _ConnectionView(self, f"{m.id}.{conn.output_port}", conn)
                     )
 
-        self._ext_slot_masks = {}  # set by initialize
+        self._ext_names = []  # set by initialize
+        self._ext_source = {}
         self._config = {"parameters": []}
         self._do_step_params = None
         self.INITIALIZED = False
@@ -398,46 +405,41 @@ class FusedStateSpaceSystem(core.System, nn.Module):
         self._n_joint_states = offset
 
         # -- input columns: internal (substituted) or external (joint u) -----
-        # External columns are keyed by the namespaced port name; the same
+        # External columns are named after the namespaced port; the same
         # port may feed several unit columns (composite submodels sharing a
-        # port object).  A vector port's slots enter its column as their sum;
-        # a port fed partly inside the cluster sums its outside slots only
-        # (``_ext_slot_masks``: 1 outside, 0 inside -- the inside slots are
-        # substituted, and the port object still holds their values, written
-        # after each step).
+        # port object).  A port a unit declares ONE column for takes the sum
+        # of its slots there (a zone's per-branch air flows: the zone sums
+        # them).  A port a unit declares a column PER SLOT for (a zone's
+        # heaters, walls, openings) gives each outside slot its own column,
+        # ``<port>[<slot>]``, holding that slot's value (19 Nov 2026: until
+        # then every column of the block took the sum of the port's outside
+        # slots, and a room with two heaters outside its cluster got their
+        # heat twice); its inside slots are substituted, and the port object
+        # still holds their values, written after each step.
         self._ext_names: List[str] = []
-        self._ext_slot_masks: Dict[str, torch.Tensor] = {}
+        #: ext column name -> (namespaced port, slot or None for the port's sum)
+        self._ext_source: Dict[str, Tuple[str, Optional[int]]] = {}
         ext_index = {}
-        ref = self._units[0]["unit"]._build_matrices()[0] if self._units else torch.zeros(1)
         for entry in self._units:
             m = entry["member"]
             cols = []  # per unit column: ("ext", j) | ("int", sender_id, out_port)
             for port, width in entry["layout"]["u"]:
-                inside = []
+                name = f"{m.id}.{port}"
                 for slot in range(width):
                     src = self._internal_recv.get((m.id, port, slot))
                     if src is not None:
                         cols.append(("int", src[0], src[1]))
-                        inside.append(slot)
-                    else:
-                        name = f"{m.id}.{port}"
-                        assert name in self._input, (
-                            f"fused input port {name} missing (an outside slot "
-                            "of a port with no outside connection)"
-                        )
-                        if name not in ext_index:
-                            ext_index[name] = len(self._ext_names)
-                            self._ext_names.append(name)
-                        cols.append(("ext", ext_index[name]))
-                name = f"{m.id}.{port}"
-                if inside and len(inside) < width:
-                    mask = torch.ones(width, dtype=ref.dtype, device=ref.device)
-                    mask[inside] = 0.0
-                    previous = self._ext_slot_masks.get(name)
-                    assert previous is None or torch.equal(previous, mask), (
-                        f"fused input port {name}: its units disagree on the inside slots"
+                        continue
+                    assert name in self._input, (
+                        f"fused input port {name} missing (an outside slot "
+                        "of a port with no outside connection)"
                     )
-                    self._ext_slot_masks[name] = mask
+                    ext = name if width == 1 else f"{name}[{slot}]"
+                    if ext not in ext_index:
+                        ext_index[ext] = len(self._ext_names)
+                        self._ext_names.append(ext)
+                        self._ext_source[ext] = (name, None if width == 1 else slot)
+                    cols.append(("ext", ext_index[ext]))
             entry["cols"] = cols
 
         # -- per-unit input transforms (e.g. the room models' balanced
@@ -807,31 +809,42 @@ class FusedStateSpaceSystem(core.System, nn.Module):
         cached per params-dict identity (theta-only work, done once per theta
         in a sequential rollout)."""
         A, B, C, D, E, F = params["matrices"]
-        # A member's Vector input (a zone's per-branch air flows) enters the
-        # fused input vector as its total: the state-space units declare one
-        # column for it, and the zone itself sums the branches.  The members'
-        # input transforms (a zone's balanced make-up flow) see those totals.
+        # A member's Vector input that its unit declares one column for (a
+        # zone's per-branch air flows) enters the fused input vector as its
+        # total: the zone itself sums the branches.  The members' input
+        # transforms (a zone's balanced make-up flow) see those totals.  A
+        # port with a column per slot (a zone's heaters) gives each outside
+        # slot's value to its own column (``_ext_source``).
         n_lead = x.dim() - 1
         # An OPTIONAL member input with no producer (a zone's make-up-air
         # port without a transfer node) still owns a joint-u column, but the
         # caller only passes connected inputs.  Its coefficients are zero in
         # that case (the member routes the term to its default slot), so a
-        # zero column stands in.  A missing required input is an error.
-        missing = [name for name in self._ext_names if name not in inputs]
+        # zero column stands in.  So does a Vector input no connection fills
+        # (``n_v == 0``, a zone without a modelled supply terminal): its
+        # column is the sum of no slots, as the member's own forward sums
+        # them, and the caller skips it.  A missing required input is an
+        # error.
+        missing = sorted({self._ext_source[name][0] for name in self._ext_names} - set(inputs))
         if missing:
-            required = [name for name in missing if not self._input[name].optional]
+            required = [
+                port
+                for port in missing
+                if not (self._input[port].optional or _slotless(self._input[port]))
+            ]
             if required:
                 raise KeyError(f"fused cluster {self.id}: missing input(s) {required}")
             ref = next(v for v in inputs.values() if v.dim() == n_lead)
             inputs = dict(inputs)
-            inputs.update({name: torch.zeros_like(ref) for name in missing})
+            inputs.update({port: torch.zeros_like(ref) for port in missing})
         port_values = {}
         for name in self._ext_names:
-            value = inputs[name]
-            if value.dim() > n_lead:
-                mask = self._ext_slot_masks.get(name)
-                if mask is not None:  # a port fed partly inside: its outside slots only
-                    value = value * mask.to(dtype=value.dtype, device=value.device)
+            port, slot = self._ext_source[name]
+            value = inputs[port]
+            if slot is not None:
+                # one slot of a port whose unit has a column per slot (a lone wired slot may come as a scalar)
+                value = value[..., slot] if value.dim() > n_lead else value
+            elif value.dim() > n_lead:
                 value = value.sum(dim=-1)
             port_values[name] = value
         summed = self._transform_inputs(port_values)
@@ -922,7 +935,7 @@ class FusedStateSpaceSystem(core.System, nn.Module):
         member's internal input (a zone's ``heatGain`` from its radiator, its
         ``wallHeatGain`` from a wall) keeps the value and history it had
         before fusion."""
-        inputs = {name: self._input[name].get() for name in self._ext_names}
+        inputs = {port: self._input[port].get() for port in {self._ext_source[name][0] for name in self._ext_names}}
         for name, source in self.input_defaults().items():
             if name in inputs:
                 inputs[name] = self._input[source].get()
