@@ -16,6 +16,24 @@ def _ua_at_nominal(heater) -> float:
     return heater.solve_UA()
 
 
+def _emitter_exponent(value) -> float:
+    """``n``, checked: the exponent of a natural-convection emitter lies
+    between 1 (linear) and 2."""
+    n = float(value)
+    if not 1.0 <= n <= 2.0:
+        raise ValueError(f"SpaceHeaterSystem: the emitter exponent n lies between 1 and 2, not {value!r}")
+    return n
+
+
+def _excess_temperature(value) -> float:
+    """``theta_ref`` or ``theta_min``, checked: an excess temperature the
+    conductance factor is a power of, so positive [K]."""
+    theta = float(value)
+    if not theta > 0.0:
+        raise ValueError(f"SpaceHeaterSystem: theta_ref and theta_min are positive [K], not {value!r}")
+    return theta
+
+
 class SpaceHeaterSystem(core.System):
     r"""
     Space Heater (Radiator) Model with Finite Element Discretization.
@@ -34,7 +52,19 @@ class SpaceHeaterSystem(core.System):
         nelements: Number of finite elements
         UA: Overall heat transfer coefficient [W/K]; by default the UA at which
             the radiator delivers its nominal power at its nominal temperatures
-            (:meth:`solve_UA`), computed when the radiator is built
+            (:meth:`solve_UA`), computed when the radiator is built.  With an
+            emitter exponent ``n`` other than 1, the conductance at the excess
+            temperature ``theta_ref``
+        n: Emitter exponent of the heat output, :math:`Q \propto \theta^n`
+            (default 1: linear in the excess temperature).  A known quantity
+            of the emitter type, about 1.3 for a panel radiator; a setting,
+            never estimated
+        theta_ref: Excess temperature at which ``UA`` is the conductance
+            [K] (default 20; used when ``n`` is not 1)
+        theta_min: Smallest excess temperature the conductance is evaluated
+            at [K] (default 0.5; used when ``n`` is not 1)
+        fusable: Fuse with the room it heats (default True); False: couple to
+            it one step late.  A radiator with ``n`` other than 1 reads False
 
     Mathematical Formulation
     ------------------------
@@ -97,6 +127,38 @@ class SpaceHeaterSystem(core.System):
 
     Both outputs are evaluated at the end-of-step element temperatures, with
     the inputs of the step.
+
+    **Emitter Exponent:**
+
+    The equations above are linear in the excess temperature of each element
+    over the room.  A rated radiator gives a heat output that grows faster
+    than that, :math:`Q \propto \theta^{n_x}` with the emitter exponent
+    :math:`n_x` (the setting ``n``, not the number of elements :math:`n`
+    above), about 1.3 for a panel radiator.  :math:`n_x` is a known quantity
+    of the emitter type: a setting, never estimated.  With :math:`n_x \neq 1`
+    each element's conductance to the room is scaled by its excess at the
+    start of the step and held over the step:
+
+    .. math::
+
+        UA_i = \frac{UA}{n} \left( \frac{\theta_i}{\theta_{ref}} \right)^{n_x - 1},
+        \qquad \theta_i = \max(T_i - T_z, \theta_{min})
+
+    so :math:`UA` is the conductance at the excess :math:`\theta_{ref}`
+    (``theta_ref``, default 20 K), and :math:`\theta_{min}` (``theta_min``,
+    default 0.5 K) keeps the factor finite and differentiable at no excess.
+    :math:`UA/n` becomes :math:`UA_i` in the element equations and in the
+    room power, :math:`Q_{room} = \sum_{i=1}^n UA_i (T_i - T_z)`; the water
+    side is unchanged.  Over one step :math:`UA_i` is constant, so the step
+    is the exact ZOH step of the linear model with these conductances.
+
+    The factor depends on the state, which a fused room-radiator block
+    cannot carry: a radiator with :math:`n_x \neq 1` reads ``fusable`` as
+    False and couples to its room one step late, as an unfused radiator
+    does.  :math:`n_x = 1` is the linear law exactly, and fuses.  Copies with
+    different ``n``, ``theta_ref`` or ``theta_min`` batch apart (the three
+    settings are structural).  The nominal solve of ``UA``'s default
+    (:meth:`solve_UA`) is that of the linear law.
 
     **Inputs and Outputs:**
 
@@ -274,8 +336,9 @@ class SpaceHeaterSystem(core.System):
        - Each element has its own thermal mass and heat transfer characteristics
        - The UA value is calculated numerically to match nominal conditions
        - Heat transfer to the room is modeled as a single UA*(T_i - T_z) term
-         per element; radiative exchange is not modeled separately but lumped
-         into the overall UA coefficient
+         per element (its conductance scaled by the emitter exponent's factor
+         when ``n`` is not 1); radiative exchange is not modeled separately
+         but lumped into the overall UA coefficient
 
     Implementation Details:
        - The model uses a state-space representation for efficient computation
@@ -296,7 +359,20 @@ class SpaceHeaterSystem(core.System):
     nelements = Setting(3, doc="Number of elements along the water flow")
     fusable = Setting(
         True, structural=True,
-        doc="Fuse with the room it heats; False: couple to it one step late",
+        doc="Fuse with the room it heats; False: couple to it one step late.  Reads False while n is not 1",
+    )
+    n = Setting(
+        1.0, convert=_emitter_exponent, structural=True,
+        doc="Emitter exponent, Q ~ (excess temperature)^n: a known quantity of the emitter type, never "
+        "estimated; 1: linear",
+    )
+    theta_ref = Setting(
+        20.0, convert=_excess_temperature, structural=True,
+        doc="Excess temperature at which UA is the conductance to the room, when n is not 1 [K]",
+    )
+    theta_min = Setting(
+        0.5, convert=_excess_temperature, structural=True,
+        doc="Smallest excess temperature the conductance is evaluated at, when n is not 1 [K]",
     )
     supplyWaterTemperature = Input(doc="Supply water temperature [degC]")
     waterFlowRate = Input(doc="Water flow rate [kg/s]")
@@ -389,7 +465,18 @@ class SpaceHeaterSystem(core.System):
     def _ss_layout(self):
         """Port <-> matrix index map, mirroring :meth:`forward` exactly:
         ``u = [supplyWaterTemperature, waterFlowRate, indoorTemperature]``;
-        output rows ``[outletWaterTemperature, toRoomPower]``."""
+        output rows ``[outletWaterTemperature, toRoomPower]``.
+
+        Only a fused block asks for it.  With an emitter exponent other than
+        1 the matrices depend on the state, so the radiator is no unit of a
+        fused block: it raises rather than run the linear law there (a
+        radiator whose ``n`` changed after the model was loaded)."""
+        if self.n != 1.0:
+            raise ValueError(
+                f"SpaceHeaterSystem '{self.id}': with the emitter exponent n = {self.n:g} the conductance to the "
+                "room depends on the state, so the radiator cannot be fused; it reads fusable=False when the model "
+                "is loaded (load the model again after changing n)"
+            )
         return {
             "u": [("supplyWaterTemperature", 1), ("waterFlowRate", 1), ("indoorTemperature", 1)],
             "y": {"outletWaterTemperature": 0, "toRoomPower": 1},
@@ -429,6 +516,10 @@ class SpaceHeaterSystem(core.System):
         physical parameters -- a pure function of ``p`` (a dict of physical values
         for :attr:`PARAM_NAMES`; defaults to ``self.<name>.get()``).  Passing ``p``
         is the functorch fast path; see the thermal system for the rationale.
+
+        These are the matrices of the linear law; with an emitter exponent
+        other than 1 they are those at the excess ``theta_ref``, which
+        :meth:`forward` scales at every step (:meth:`_at_the_excess`).
         """
         if p is None:
             p = {name: getattr(self, name).get() for name in self.PARAM_NAMES}
@@ -511,8 +602,15 @@ class SpaceHeaterSystem(core.System):
         (the coupling into thermal), and toRadiatorPower = waterFlowRate * c_p
         * (supplyWaterTemperature - outletWaterTemperature), the heat taken
         from the heating circuit.  Both at the end-of-step state.
+
+        With an emitter exponent ``n`` other than 1 each element's
+        conductance to the room is taken at its excess at the start of the
+        step (:meth:`_at_the_excess`); ``n`` = 1 is the linear step as it is.
         """
-        A, B, C_out, D, E, F = params["matrices"]
+        matrices = params["matrices"]
+        if self.n != 1.0:
+            matrices = self._at_the_excess(matrices, x, inputs["indoorTemperature"])
+        A, B, C_out, D, E, F = matrices
         u = torch.stack(
             [
                 inputs["supplyWaterTemperature"],
@@ -539,6 +637,29 @@ class SpaceHeaterSystem(core.System):
         outputs.update(self._ss_derived_outputs(inputs, outputs))
         return x_next, outputs
 
+    def _at_the_excess(self, matrices, x, indoor):
+        """The step's matrices with each element's conductance to the room at
+        its excess at the start of the step (the emitter exponent).
+
+        ``matrices`` are those of the linear law, whose conductance per
+        element is ``UA/n``.  Each element's factor ``(theta_i /
+        theta_ref)^(n_x - 1)``, ``theta_i = max(x_i - indoor, theta_min)``,
+        scales its row of ``A`` and ``B`` (their only terms are the
+        conductance to the room; the water flow's are ``E`` and ``F``,
+        unchanged) and its entry of the room power row of ``C``; ``D``'s room
+        power entry is minus the sum of the scaled conductances.
+        """
+        A, B, C_out, D, E, F = matrices
+        excess = torch.clamp(x - indoor.unsqueeze(-1), min=self.theta_min)
+        factor = (excess / self.theta_ref) ** (self.n - 1.0)  # (..., nelements)
+        ua = C_out[..., 1, :] * factor  # each element's conductance to the room [W/K]
+        C_scaled = torch.stack([C_out[..., 0, :].expand_as(ua), ua], dim=-2)
+        power_row = torch.eye(2, dtype=ua.dtype, device=ua.device)[1]
+        input_indoor = torch.eye(B.shape[-1], dtype=ua.dtype, device=ua.device)[2]
+        D_scaled = -ua.sum(dim=-1)[..., None, None] * power_row.reshape(2, 1) * input_indoor.reshape(1, -1)
+        rows = factor.unsqueeze(-1)
+        return rows * A, rows * B, C_scaled, D_scaled, E, F
+
     def solve_UA(self) -> float:
         """The ``UA`` that meets the radiator's nominal sizing.
 
@@ -552,6 +673,10 @@ class SpaceHeaterSystem(core.System):
 
             heater.UA = heater.solve_UA()
 
+        The solve is that of the linear law, whatever the emitter exponent
+        ``n``: with ``n`` other than 1 the radiator meets its nominal power
+        where its element excesses are near ``theta_ref``.
+
         Returns:
             The heat transfer coefficient [W/K].
         """
@@ -560,6 +685,25 @@ class SpaceHeaterSystem(core.System):
         )
         root = fsolve(self._ua_residual, UA0, full_output=True)
         return float(root[0][0])
+
+
+def _get_fusable(heater) -> bool:
+    return bool(heater.__dict__.get("_fusable", True)) and heater.__dict__.get("n", 1.0) == 1.0
+
+
+def _set_fusable(heater, value) -> None:
+    heater.__dict__["_fusable"] = value
+
+
+# ``fusable`` as the fusion decision reads it: the declared setting holds the
+# choice, and a radiator with an emitter exponent other than 1 reads False
+# whatever the choice (its conductance depends on its state, which a fused
+# block cannot carry).  A property, so that it holds however n and fusable are
+# set: by the constructor, by assignment, by a saved model or a batched copy.
+# Set here because the names of a class body are its declarations'.
+SpaceHeaterSystem.fusable = property(
+    _get_fusable, _set_fusable, doc=SpaceHeaterSystem._declarations["setting"]["fusable"].doc
+)
 
 
 # Deprecated aliases (removed in twin4build 2.1)
