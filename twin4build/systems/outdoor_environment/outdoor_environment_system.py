@@ -45,6 +45,12 @@ class OutdoorEnvironmentSystem(core.System):
             :meth:`Model.set_transformations` uses.
         globalIrradiation_transformation: The same for the irradiation
             (clipping a sensor's spikes).
+
+    After a run's read, ``filled_feeds`` holds, for every feed whose reader's
+    declared ``fill`` gave a value, the ``(n_s, n_t)`` booleans of those
+    steps; :func:`twin4build.utils.scoring_mask.filled_downstream` leaves
+    unscored what they reach through that feed's connections, as it does for
+    an input sensor's filled steps.
     """
 
     #: The names 1.x saved the transformations under.
@@ -121,6 +127,7 @@ class OutdoorEnvironmentSystem(core.System):
         """Every output on the run's grid, from its reader."""
         start_time, end_time, step_sizes = self.periods(timestamps, step_size)
         values = {}
+        filled = {}
         for feed in self.FEEDS:
             reader = getattr(self, f"{feed}_source")
             if reader is None:
@@ -128,11 +135,17 @@ class OutdoorEnvironmentSystem(core.System):
                     values[feed] = np.full(timestamps.shape, float(self.co2_default))
                     continue
                 raise ValueError(f"OutdoorEnvironmentSystem '{self.id}': no reader for {feed} ({feed}_source)")
-            values[feed] = reader.read(
+            reading = reader.read(
                 start_time, end_time, step_sizes,
                 transformation=getattr(self, f"{feed}_transformation", None),
                 owner=f"{self.id}.{feed}",
-            ).values
+            )
+            values[feed] = reading.values
+            mask = getattr(reading, "filled", None)
+            if mask is not None and np.asarray(mask).any():
+                filled[feed] = np.asarray(mask, dtype=bool)
+        # the steps a declared fill gave a value, per feed (what they reach is not scored)
+        self.filled_feeds = filled
         if self.apply_correction:
             # the correction's parameters as they are at run start
             a = self.a.get().reshape(-1)[0]
