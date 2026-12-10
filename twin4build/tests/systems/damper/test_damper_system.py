@@ -155,6 +155,20 @@ class TestDamperTorchSystem(unittest.TestCase):
         self.assertAlmostEqual(g_phi0.item(), 0.5, places=6)
         self.assertAlmostEqual(g_a.item(), 0.0, places=6)
 
+    def test_a_closed_flow_of_zero_still_feels_phi0(self):
+        """At ``phi0 = 0`` the closed flow sits on the kink at zero flow; its
+        gradient along ``phi0`` is the open side's, ``nominal``, on every torch
+        version, so a fit started there can open the closed flow."""
+        a = torch.tensor(1.0)
+        phi0 = torch.tensor(0.0, requires_grad=True)
+        nominal = torch.tensor(0.5)
+        damper = DamperSystem(id="kink", a=1.0, nominalAirFlowRate=0.5, phi0=0.0)
+        c = damper.derive({"a": a, "phi0": phi0, "nominalAirFlowRate": nominal}, 600.0)["c"]
+        closed = DamperSystem.characteristic(a, nominal, torch.tensor(0.0), c)
+        (g_phi0,) = torch.autograd.grad(closed, (phi0,))
+        self.assertAlmostEqual(closed.item(), 0.0, places=6)
+        self.assertAlmostEqual(g_phi0.item(), 0.5, places=6)
+
     def test_the_old_tie_raises_with_its_replacement(self):
         """``set_c`` and ``c_tied`` raise instead of doing nothing."""
         damper = DamperSystem(id="old_tie")

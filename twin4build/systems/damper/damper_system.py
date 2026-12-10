@@ -155,7 +155,11 @@ class DamperSystem(core.System):
         so ``b`` stays finite.  Shared with ``OccupancySystem``."""
         c = -a if c is None else c
         b = torch.log(torch.clamp(nominal - c, min=1e-9) / a)
-        return torch.clamp(a * torch.exp(b * position) + c, min=0.0)
+        flow = a * torch.exp(b * position) + c
+        # At zero flow the kink takes the open side's slope on every torch version: torch.clamp's gradient
+        # exactly at its bound is 1 on torch 2.11 and 0 on 2.14, and a damper closed at a closed flow of
+        # zero (phi0 = 0) would give phi0 no gradient on the newer one.
+        return torch.where(flow >= 0.0, flow, torch.zeros_like(flow))
 
 
 # Deprecated aliases (removed in twin4build 2.1)
