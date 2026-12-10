@@ -3,7 +3,7 @@ from __future__ import annotations
 # Standard library imports
 import datetime
 import inspect
-from typing import Any, FrozenSet, Hashable, List, Optional, Tuple, Union
+from typing import Any, Dict, FrozenSet, Hashable, List, Optional, Tuple, Union
 
 import copy
 
@@ -1750,7 +1750,7 @@ class System(nn.Module, metaclass=SystemMeta):
         """
         return None
 
-    def size_parameter(self, path: str, value=None) -> bool:
+    def size_parameter(self, path: str, value=None, anchor=None) -> bool:
         """Mark the parameter at ``path`` as sized, its bounds relative.
 
         A size quantity (a nominal flow, a capacity, a volume) declares
@@ -1761,16 +1761,21 @@ class System(nn.Module, metaclass=SystemMeta):
         is set when given, and the instance's ``lb`` / ``ub`` become ``lo``
         / ``hi`` times the parameter's value.  The sized value is the
         anchor: a later value (a warm start, a fit's result) moves the
-        parameter, not its bounds.
+        parameter, not its bounds.  The anchor is kept in the spec
+        (``"size"``) and saved with the model (:meth:`sizes`), so a loaded
+        model has the bounds its sizing gave it.
 
         Args:
             path: The attribute path, as in ``_config["parameters"]``
                 (``"heat_recovery.primaryAirFlowRateMax"``).
             value: The sized value; ``None`` anchors at the current one.
+            anchor: The size to anchor the bounds at, leaving the value as it
+                is (a saved model's size, restored on load); it overrides
+                the value as the anchor.
 
         Returns:
             bool: Whether the bounds were made relative: ``False`` for an
-            attribute without ``"relative"`` in its spec, or a value that
+            attribute without ``"relative"`` in its spec, or a size that
             is not positive (the absolute bounds then stay).
         """
         *prefix, leaf = path.split(".")
@@ -1787,7 +1792,10 @@ class System(nn.Module, metaclass=SystemMeta):
         entry = spec.get(leaf) if isinstance(spec, dict) else None
         if not isinstance(entry, dict) or "relative" not in entry:
             return False
-        sized = np.asarray(param.get().detach().cpu(), dtype=float).reshape(-1)
+        if anchor is not None:
+            sized = np.asarray(anchor, dtype=float).reshape(-1)
+        else:
+            sized = np.asarray(param.get().detach().cpu(), dtype=float).reshape(-1)
         if not np.all(sized > 0):
             LOGGER.warning(
                 "%s.%s: sized value %s is not positive; its absolute bounds stay",
@@ -1796,13 +1804,52 @@ class System(nn.Module, metaclass=SystemMeta):
             return False
         lo, hi = entry["relative"]
 
-        def bound(factor):
-            b = factor * sized
-            return float(b[0]) if b.size == 1 or np.all(b == b[0]) else b.tolist()
+        def per_instance(values):
+            return float(values[0]) if values.size == 1 or np.all(values == values[0]) else values.tolist()
 
         # a new dict: the spec may be shared with another instance's
-        owner.parameter = {**spec, leaf: {**entry, "lb": bound(lo), "ub": bound(hi), "sized": True}}
+        owner.parameter = {
+            **spec,
+            leaf: {**entry, "lb": per_instance(lo * sized), "ub": per_instance(hi * sized), "sized": True,
+                   "size": per_instance(sized)},
+        }
         return True
+
+    #: The key suffix a size is saved under (``"mass.V.sized"``): no parameter has such an attribute, so the key
+    #: cannot be taken for a parameter's own (``.size`` would be a tensor's method).
+    SIZE_SUFFIX = ".sized"
+
+    def sizes(self) -> Dict[str, Any]:
+        """The sizes of this system's sized parameters, ``{path: size}`` (``"mass.V": 120.0``; a list for a
+        batched one with differing sizes): what :meth:`size_parameter` anchored their bounds at.  They are saved
+        with the model (:meth:`populate_config`, ``"sizes"``) and restored on load (:meth:`restore_sizes`)."""
+        cfg = getattr(self, "_config", None)
+        paths = cfg.get("parameters", []) if isinstance(cfg, dict) else []
+        found = {}
+        for path in paths if isinstance(paths, (list, tuple)) else []:
+            if not isinstance(path, str):
+                continue
+            *prefix, leaf = path.split(".")
+            try:
+                owner = rgetattr(self, ".".join(prefix)) if prefix else self
+            except AttributeError:
+                continue
+            spec = getattr(owner, "parameter", None)
+            entry = spec.get(leaf) if isinstance(spec, dict) else None
+            if isinstance(entry, dict) and entry.get("sized") and entry.get("size") is not None:
+                found[path] = entry["size"]
+        return found
+
+    def restore_sizes(self, sizes: Dict[str, Any]) -> None:
+        """Anchor the bounds of the parameters ``sizes`` names (``{path: size}``, or the saved keys with
+        :data:`SIZE_SUFFIX`) at their saved sizes; the values stay.  A path this system has no parameter for is
+        skipped with a warning (a model saved by an older class)."""
+        for key, size in sizes.items():
+            path = key[: -len(self.SIZE_SUFFIX)] if key.endswith(self.SIZE_SUFFIX) else key
+            try:
+                self.size_parameter(path, anchor=size)
+            except AttributeError:
+                LOGGER.warning("%s: a saved size for %s, which it has no parameter for", self.id, path)
 
     def populate_config(self) -> dict:
         """
@@ -1862,4 +1909,9 @@ class System(nn.Module, metaclass=SystemMeta):
                     v = rgetattr(self, attr)
                     v = extract_value(v)
                     d[key][attr] = v
+        # the sizes the bounds are relative to (size_parameter): a saved value alone would reload with the class's
+        # absolute bounds (19 Nov 2026)
+        sizes = self.sizes()
+        if sizes:
+            d["sizes"] = {f"{path}{self.SIZE_SUFFIX}": size for path, size in sizes.items()}
         return d

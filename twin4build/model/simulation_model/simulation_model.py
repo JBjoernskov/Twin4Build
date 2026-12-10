@@ -1823,6 +1823,10 @@ class SimulationModel:
         """
         for key in d.keys():
             entry = d[key]
+            if key == "sizes" and isinstance(entry, dict):
+                # the sizes the bounds are relative to (System.populate_config), not parameters
+                component.restore_sizes(entry)
+                continue
             cond = isinstance(entry, dict) and all(
                 [rhasattr(component, k) for k in entry.keys()]
             )
@@ -4313,6 +4317,23 @@ class SimulationModel:
                     # A nested flag (``supply_damper.c_tied``): no constructor
                     # takes the dotted key, so it is written to the owner.
                     rsetattr(component, key, value)
+            # The sizes the bounds are relative to (``mass.V.sized``, System.populate_config): after the values,
+            # which they leave as they are (19 Nov 2026: a loaded model had its class's absolute bounds).
+            # (one JSON literal "sizes": flatten_dict keeps a dict whose keys are no attributes whole)
+            sizes = {
+                key: value for key, value in attributes.items()
+                if value is not None and key.endswith(core.System.SIZE_SUFFIX)
+            }
+            saved = attributes.get("sizes")
+            if isinstance(saved, str):
+                try:
+                    saved = json.loads(saved)
+                except ValueError:
+                    saved = None
+            if isinstance(saved, dict):
+                sizes.update(saved)
+            if sizes:
+                component.restore_sizes(sizes)
             # Check if the component already exists
             self.add_component(component)
         LOGGER.remove_level()
