@@ -53,7 +53,7 @@ class BuildingSpaceThermalSystem(core.System):
 
     .. math::
 
-       C_{air}\frac{dT_i}{dt} = \frac{T_w - T_i}{R_{in}} + \sum_{j}\dot{Q}_{wall,j} + \sum_{k}\dot{Q}_{exch,k} + Q_{occ} N_{occ} + Q_{sh} + Q_{plug} + f_{air}\Phi_{sol} + c_p\dot{m}_{sup}(T_{sup} - T_i) + c_p\dot{m}_{mu}(T_{mu} - T_i) + c_p\dot{m}_{inf}(T_o - T_i)
+       C_{air}\frac{dT_i}{dt} = \frac{T_w - T_i}{R_{in}} + \sum_{j}\dot{Q}_{wall,j} + \sum_{k}\dot{Q}_{exch,k} + Q_{occ} N_{occ} + Q_{sh} + Q_{plug} + f_{air}\Phi_{sol} + c_p\varepsilon\dot{m}_{sup}(T_{sup} - T_i) + c_p\dot{m}_{mu}(T_{mu} - T_i) + c_p\dot{m}_{inf}(T_o - T_i)
 
     The last term is the infiltration :math:`\dot{m}_{inf}`: outdoor air
     through the envelope, balanced by room air leaving, the same flow the CO2
@@ -155,7 +155,7 @@ class BuildingSpaceThermalSystem(core.System):
 
     .. math::
 
-       \mathbf{F}[1, 0, 3] = \frac{c_p}{C_{air}} \quad \text{(supply flow} \cdot T_{sup}\text{)}, \qquad
+       \mathbf{F}[1, 0, 3] = \frac{\varepsilon c_p}{C_{air}} \quad \text{(supply flow} \cdot T_{sup}\text{)}, \qquad
        \mathbf{F}[2, 0, 7] = \frac{c_p}{C_{air}} \quad \text{(make-up flow} \cdot T_{mu}\text{)}
 
     An outdoor make-up stream (``makeUpAirTemperature`` unwired) carries the
@@ -171,7 +171,12 @@ class BuildingSpaceThermalSystem(core.System):
 
     .. math::
 
-       \dot{Q}_{vent} = \dot{m}_{sup} c_p (T_{sup} - T_i) + \dot{m}_{mu} c_p (T_{mu} - T_i)
+       \dot{Q}_{vent} = \varepsilon \dot{m}_{sup} c_p (T_{sup} - T_i) + \dot{m}_{mu} c_p (T_{mu} - T_i)
+
+    :math:`\varepsilon` (``eps_vent``, 0.1-1, default 1) is the supply's ventilation effectiveness: the share of the
+    supply that mixes with the room's air; the rest leaves by the extract at the supply's state and brings the room
+    neither heat nor CO2.  In a :class:`BuildingSpaceSystem` it is the CO2 model's ``mass.eps_vent``: one share for
+    both balances.  At 1 the matrices are bit-identical to those without it.
 
     With :math:`\dot{m}_{sup} \ge \dot{m}_{exh}` the surplus supply leaves
     through the envelope at room state and the exhaust flow drops out; with
@@ -260,7 +265,9 @@ class BuildingSpaceThermalSystem(core.System):
     supplyAirTemperature = Input(doc="Supply air temperature [degC]")
     globalIrradiation = Input(doc="Solar irradiation [W/m2]")
     numberOfPeople = Input(doc="Number of occupants")
-    heatGain = Input(doc="Space heater heat input [W]")
+    heatGain = Input(
+        size="wired", doc="Heat input of the space heaters [W], one slot per heater (all of it into the air)"
+    )
     makeUpAirTemperature = Input(
         default=outdoorTemperature, doc="Temperature of the make-up air [degC]; unwired: outdoor air"
     )
@@ -274,6 +281,11 @@ class BuildingSpaceThermalSystem(core.System):
     wallTemperature = Output(init=20.0, doc="Exterior wall temperature [degC]")
     surplusAirFlowRate = Output(doc="Supply in excess of the exhaust [kg/s]")
     makeUpAirFlowRate = Output(doc="Exhaust in excess of the supply, made up through the envelope [kg/s]")
+    exhaustAirTemperature = Output(
+        init=20.0,
+        doc="Temperature of the air the room's extract draws [degC]: the room's air, with the short-circuited share "
+            "of the supply (1 - eps_vent, at most the extract flow) at the supply temperature",
+    )
     temperatures = State(size=2, init=20.0, names=["T_air", "T_wall"], doc="Indoor air and wall temperatures [degC]")
     C_air = Parameter(1e6, lb=1000.0, ub=3e6, relative=(0.1, 10.0), scaling="log", doc="Indoor air capacitance [J/K]")
     C_wall = Parameter(1e6, lb=1e4, ub=1e7, relative=(0.1, 10.0), scaling="log", doc="Exterior wall capacitance [J/K]")
@@ -285,9 +297,29 @@ class BuildingSpaceThermalSystem(core.System):
     f_wall = Parameter(0.3, lb=0.0, ub=1.0, doc="Share of the solar gain on the wall [-]")
     Q_occ_gain = Parameter(100.0, lb=50.0, ub=200.0, doc="Heat gain per occupant [W]")
     m_inf = Parameter(0.0, lb=0.0, ub=0.01, doc="Infiltration air flow [kg/s] (in a room: mass.m_inf)")
+    eps_vent = Parameter(1.0, lb=0.1, ub=1.0,
+                         doc="Ventilation effectiveness: the share of the supply that mixes with the room's air [-] "
+                             "(in a room: mass.eps_vent, one share for heat and CO2)")
     eta_inf = Parameter(
         0.0, lb=0.0, ub=1.0, doc="Share of the indoor-outdoor difference the outdoor air has recovered [-]"
     )
+
+    @property
+    def n_heaters(self) -> int:
+        """The heat slots: one per connected space heater (19 Nov 2026: a room whose emitters sit on two heating
+        circuits has a heater per circuit; until then the port took one), at least one, so a room without a heater
+        keeps the layout it always had (the slot reads 0 while nothing feeds it)."""
+        return max(1, int(self.input["heatGain"]._n_v or 0))
+
+    @n_heaters.setter
+    def n_heaters(self, n: int) -> None:
+        # The width of a model stepped on its own (wiring gives it otherwise).
+        self.input["heatGain"]._n_v = int(n)
+
+    @property
+    def MAKE_UP_TEMPERATURE_SLOT(self) -> int:
+        """The slot of ``makeUpAirTemperature`` in ``u``: after the six base inputs and the heaters' slots."""
+        return 6 + self.n_heaters
 
     @property
     def n_walls(self) -> int:
@@ -326,9 +358,11 @@ class BuildingSpaceThermalSystem(core.System):
         n = max(int(c.numel()) for c in caps)
         return torch.stack([c.expand(n) for c in caps], dim=-1)
 
-    SS_DERIVED_OUTPUT_PORTS = ("surplusAirFlowRate", "makeUpAirFlowRate")
-    SS_DERIVED_INPUT_PORTS = ("supplyAirFlowRate", "exhaustAirFlowRate")
-    SS_DERIVED_ROW_PORTS = ()
+    SS_DERIVED_OUTPUT_PORTS = ("surplusAirFlowRate", "makeUpAirFlowRate", "exhaustAirTemperature")
+    SS_DERIVED_INPUT_PORTS = ("supplyAirFlowRate", "exhaustAirFlowRate", "supplyAirTemperature")
+    SS_DERIVED_ROW_PORTS = ("indoorTemperature",)
+    #: The extract temperature reads the supply's short-circuited share (``eps_vent``).
+    SS_DERIVED_PARAM_NAMES = ("eps_vent",)
 
     #: The imbalance flows depend on the flow ports alone, not on the state or a parameter
     #: (:mod:`twin4build.model.signal_dependencies`); the temperatures are undeclared (everything).
@@ -341,13 +375,32 @@ class BuildingSpaceThermalSystem(core.System):
     OUTPUT_PROJECTIONS = {"surplusAirFlowRate": "AirImbalanceSystem", "makeUpAirFlowRate": "AirImbalanceSystem"}
 
     @staticmethod
-    def _ss_derived_outputs(inputs, rows):
+    def _ss_derived_outputs(inputs, rows, params=None):
         """The air-flow imbalance of the step from the supply and exhaust
         flows (the ports' values, before the make-up transform): the surplus
         and the make-up flow
-        (:mod:`~twin4build.systems.building_space.air_balance`)."""
-        surplus, make_up = air_balance.imbalance_flows(inputs["supplyAirFlowRate"], inputs["exhaustAirFlowRate"])
-        return {"surplusAirFlowRate": surplus, "makeUpAirFlowRate": make_up}
+        (:mod:`~twin4build.systems.building_space.air_balance`); and the
+        temperature of the air the extract draws: the short-circuited share of
+        the supply, ``min((1 - eps) m_sup, m_exh)``, leaves at the supply
+        temperature, the rest of the extract is the room's air at the end of
+        the step (no extract: the room's air).  At ``eps = 1`` it is the room's
+        air exactly."""
+        m_sup, m_exh = inputs["supplyAirFlowRate"], inputs["exhaustAirFlowRate"]
+        surplus, make_up = air_balance.imbalance_flows(m_sup, m_exh)
+        out = {"surplusAirFlowRate": surplus, "makeUpAirFlowRate": make_up}
+        T_room = rows.get("indoorTemperature")
+        if T_room is not None:
+            eps = (params or {}).get("eps_vent")
+            if eps is None:
+                out["exhaustAirTemperature"] = T_room
+            else:
+                eps = torch.as_tensor(eps, dtype=T_room.dtype, device=T_room.device)
+                bypass = torch.minimum((1.0 - eps) * m_sup, m_exh)
+                has_exhaust = m_exh > 1e-9
+                share = torch.where(has_exhaust, bypass / torch.where(has_exhaust, m_exh, torch.ones_like(m_exh)),
+                                    torch.zeros_like(m_exh))
+                out["exhaustAirTemperature"] = T_room + share * (inputs["supplyAirTemperature"] - T_room)
+        return out
 
     #: Fusable coupling ports (see FusedStateSpaceSystem): connected
     #: WallSystem and opening heat flows enter the linear B matrix, and
@@ -359,19 +412,17 @@ class BuildingSpaceThermalSystem(core.System):
     #: :meth:`System.state_output_ports`).
     STATE_OUTPUT_PORTS = {"indoorTemperature": 0}
 
-    #: Base slot of ``makeUpAirTemperature`` in ``u`` (after ``heatGain``).
-    MAKE_UP_TEMPERATURE_SLOT = 7
-
     def _ss_layout(self):
         """Port <-> matrix index map, mirroring :meth:`forward` exactly.
 
         ``u = [outdoorTemperature, supplyAirFlowRate, exhaustAirFlowRate,
-        supplyAirTemperature, globalIrradiation, numberOfPeople, heatGain,
-        makeUpAirTemperature, wallHeatGain x n_walls, exchangeHeatGain x
-        n_exchanges, plugLoad, infiltrationAirFlowRate]`` (the exhaust slot
-        holds the make-up flow after :meth:`_ss_transform_inputs`); output
-        rows are the observed states.  Valid once the ports are sized (needs
-        ``n_walls`` and ``n_exchanges``).
+        supplyAirTemperature, globalIrradiation, numberOfPeople, heatGain x
+        n_heaters, makeUpAirTemperature, wallHeatGain x n_walls,
+        exchangeHeatGain x n_exchanges, plugLoad, infiltrationAirFlowRate]``
+        (the exhaust slot holds the make-up flow after
+        :meth:`_ss_transform_inputs`); output rows are the observed states.
+        Valid once the ports are sized (needs ``n_heaters``, ``n_walls`` and
+        ``n_exchanges``).
         """
         u = [
             ("outdoorTemperature", 1),
@@ -380,9 +431,10 @@ class BuildingSpaceThermalSystem(core.System):
             ("supplyAirTemperature", 1),
             ("globalIrradiation", 1),
             ("numberOfPeople", 1),
-            ("heatGain", 1),
-            ("makeUpAirTemperature", 1),
         ]
+        if self.n_heaters > 0:
+            u.append(("heatGain", self.n_heaters))
+        u.append(("makeUpAirTemperature", 1))
         if self.n_walls > 0:
             u.append(("wallHeatGain", self.n_walls))
         if self.n_exchanges > 0:
@@ -437,8 +489,10 @@ class BuildingSpaceThermalSystem(core.System):
         if p is None:
             p = {name: getattr(self, name).get() for name in self.PARAM_NAMES}
         n_states = 2  # air and wall temperature
-        # the eight base inputs, the walls, the openings, the plug load, the infiltration
-        n_inputs = 10 + self.n_walls + self.n_exchanges
+        # the six base inputs, the heaters, the make-up temperature, the walls, the openings, the plug load, the
+        # infiltration
+        n_heaters = self.n_heaters
+        n_inputs = 9 + n_heaters + self.n_walls + self.n_exchanges
 
         # Parameter values, shape (n_c_param,); may be 1 even when self.n_c > 1
         # (batched components share identical params).
@@ -469,9 +523,12 @@ class BuildingSpaceThermalSystem(core.System):
             dim=1,
         )
 
-        # Base slots: [T_out, m_sup, m_mu, T_sup, irradiation, N, Q_heat, T_mu]
-        air_inputs = [air_outdoor, zero, zero, zero, f_air / C_air, Q_occ_gain / C_air, 1 / C_air, zero]
-        wall_inputs = [wall_outdoor, zero, zero, zero, f_wall / C_wall, zero, zero, zero]
+        # Base slots: [T_out, m_sup, m_mu, T_sup, irradiation, N, Q_heat x n_heaters, T_mu]: every heater's heat
+        # into the air
+        air_inputs = [air_outdoor, zero, zero, zero, f_air / C_air, Q_occ_gain / C_air] + [1 / C_air] * n_heaters
+        air_inputs.append(zero)
+        wall_inputs = [wall_outdoor, zero, zero, zero, f_wall / C_wall, zero] + [zero] * n_heaters
+        wall_inputs.append(zero)
         air_inputs.extend([1 / C_air] * self.n_walls)
         wall_inputs.extend([zero] * self.n_walls)
         # the openings' heat flows and the plug load: heat into the air node
@@ -490,8 +547,9 @@ class BuildingSpaceThermalSystem(core.System):
         # Balanced ventilation (see air_balance.py): slot 1 is the supply
         # flow, slot 2 the make-up flow max(m_exh - m_sup, 0).  Each entering
         # stream displaces room air at T_i (E) and brings heat at its own
-        # temperature (F): supply at T_sup (slot 3), make-up at T_mu (slot 7,
-        # the outdoor temperature unless makeUpAirTemperature is wired).
+        # temperature (F): supply at T_sup (slot 3), make-up at T_mu (the slot
+        # after the heaters', the outdoor temperature unless
+        # makeUpAirTemperature is wired).
         input_basis = torch.eye(n_inputs, dtype=dt, device=dev)
         state_basis = torch.eye(n_states, dtype=dt, device=dev)
         u_supply_flow = input_basis[1]
@@ -500,18 +558,20 @@ class BuildingSpaceThermalSystem(core.System):
         u_make_up_temperature = input_basis[self.MAKE_UP_TEMPERATURE_SLOT]
         state_air = state_basis[0]
         gain = (constants.CP_AIR / C_air).reshape(n_c, 1, 1, 1)
+        # the supply stream mixes with the room's air at its effectiveness (1: all of it); the make-up stream fully
+        supply_mixing = (p["eps_vent"] * torch.ones_like(C_air)).reshape(n_c, 1, 1, 1)
         # An outdoor make-up stream carries the outdoor air's unrecovered share
         # of its heat, like the infiltration; a stream from a neighbouring zone
         # all of it.
         make_up_keep = (keep if self._make_up_is_outdoor_air() else torch.ones_like(keep)).reshape(n_c, 1, 1, 1)
         E = (
             -gain
-            * (u_supply_flow.reshape(1, n_inputs, 1, 1) + make_up_keep * u_make_up_flow.reshape(1, n_inputs, 1, 1))
+            * (supply_mixing * u_supply_flow.reshape(1, n_inputs, 1, 1) + make_up_keep * u_make_up_flow.reshape(1, n_inputs, 1, 1))
             * state_air.reshape(1, 1, n_states, 1)
             * state_air.reshape(1, 1, 1, n_states)
         )
         F = gain * state_air.reshape(1, 1, n_states, 1) * (
-            u_supply_flow.reshape(1, n_inputs, 1, 1) * u_supply_temperature.reshape(1, 1, 1, n_inputs)
+            supply_mixing * u_supply_flow.reshape(1, n_inputs, 1, 1) * u_supply_temperature.reshape(1, 1, 1, n_inputs)
             + make_up_keep
             * u_make_up_flow.reshape(1, n_inputs, 1, 1)
             * u_make_up_temperature.reshape(1, 1, 1, n_inputs)
@@ -538,8 +598,8 @@ class BuildingSpaceThermalSystem(core.System):
             "surplusAirFlowRate", "makeUpAirFlowRate"})``.
         """
         A, B, C, D, E, F = params["matrices"]
-        # the imbalance from the ports' values, before the make-up transform
-        derived = self._ss_derived_outputs(inputs, {})
+        # the derived outputs read the ports' values, before the make-up transform
+        ports = dict(inputs)
         inputs = {**inputs, **self._ss_transform_inputs(inputs)}
         cols = [
             inputs["outdoorTemperature"],
@@ -548,10 +608,15 @@ class BuildingSpaceThermalSystem(core.System):
             inputs["supplyAirTemperature"],
             inputs["globalIrradiation"],
             inputs["numberOfPeople"],
-            inputs["heatGain"],
-            inputs["makeUpAirTemperature"],
         ]
-        u = torch.stack(cols, dim=-1)  # (n_c, 8)
+        u = torch.stack(cols, dim=-1)  # (n_c, 6)
+        heat = inputs.get("heatGain")
+        if heat is None or (heat.dim() == u.dim() and heat.shape[-1] == 0):
+            heat = torch.zeros_like(u[..., :1]).expand(*u.shape[:-1], self.n_heaters)  # no heater: no heat
+        elif heat.dim() < u.dim():
+            heat = heat.unsqueeze(-1)
+        u = torch.cat([u, heat], dim=-1)
+        u = torch.cat([u, inputs["makeUpAirTemperature"].unsqueeze(-1)], dim=-1)
         if self.n_walls > 0:
             u = torch.cat([u, inputs["wallHeatGain"]], dim=-1)
         if self.n_exchanges > 0:
@@ -560,6 +625,9 @@ class BuildingSpaceThermalSystem(core.System):
             [u, inputs["plugLoad"].unsqueeze(-1), inputs[air_balance.INFILTRATION_PORT].unsqueeze(-1)], dim=-1
         )
         x_next, y = bilinear_onestep(A, B, C, D, E, F, x, u, step_size)
+        derived = self._ss_derived_outputs(
+            ports, {"indoorTemperature": y[..., 0]}, {name: params[name] for name in self.SS_DERIVED_PARAM_NAMES}
+        )
         return x_next, {"indoorTemperature": y[..., 0], "wallTemperature": y[..., 1], **derived}
 
 
