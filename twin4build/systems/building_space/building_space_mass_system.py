@@ -57,7 +57,7 @@ assert tuple(range(*ACTIVE_INPUT_SLICE.indices(N_INPUTS))) == ACTIVE_INPUT_SLOTS
 
 
 def mass_matrices(V, G_occ, m_inf, n_c, make_up_co2_slot=OUTDOOR_CO2_SLOT, n_exchanges=0, supply_co2=False,
-                  infiltration_column=False):
+                  infiltration_column=False, eps_vent=None):
     r"""``(A, B, C, D, E, F)`` of the room CO2 mass balance -- the single
     source of the matrix contract.
 
@@ -79,6 +79,11 @@ def mass_matrices(V, G_occ, m_inf, n_c, make_up_co2_slot=OUTDOOR_CO2_SLOT, n_exc
     concentration the supply stream brings in (``supplyAirCO2`` wired, e.g. a
     storey interior supplied by its rooms' surplus air); without it the supply
     stream brings the outdoor level.
+
+    ``eps_vent`` (``(n_c,)``; ``None``: 1) is the supply stream's ventilation effectiveness: the share of the supply
+    that mixes with the room's air, the rest leaving by the extract at the supply's concentration.  It scales the
+    supply stream's terms (slot 0 of ``E`` and ``F``) only; at 1 the matrices are
+    bit-identical to those without it.
 
     ``n_exchanges`` appends one ``exchangeCO2Gain`` column per connected
     :class:`~twin4build.systems.utils.opening_system.OpeningSystem`, a linear
@@ -128,8 +133,10 @@ def mass_matrices(V, G_occ, m_inf, n_c, make_up_co2_slot=OUTDOOR_CO2_SLOT, n_exc
     # entering stream displaces room air at C (E) and brings outdoor air
     # at C_out (F, slot 2).
     # E matrix for input-state coupling: shape (n_c, n_inputs, n_states, n_states)
+    # the supply stream mixes with the room's air at its effectiveness (1: all of it)
+    supply_mixing = (1 / air_mass) if eps_vent is None else (eps_vent / air_mass)
     E = torch.stack(
-        [-1 / air_mass, -1 / air_mass, zero, zero, zero] + [zero] * (n_supply + int(n_exchanges) + n_inflow), dim=1
+        [-supply_mixing, -1 / air_mass, zero, zero, zero] + [zero] * (n_supply + int(n_exchanges) + n_inflow), dim=1
     ).reshape(n_c, n_inputs, n_states, n_states)
 
     # F matrix for input-input coupling: shape (n_c, n_inputs, n_states, n_inputs)
@@ -138,11 +145,11 @@ def mass_matrices(V, G_occ, m_inf, n_c, make_up_co2_slot=OUTDOOR_CO2_SLOT, n_exc
     # ``make_up_co2_slot`` -- outdoor unless a transfer node is wired.
     input_basis = torch.eye(n_inputs, dtype=dt, device=dev)
     supply_co2_slot = SUPPLY_CO2_SLOT if n_supply else OUTDOOR_CO2_SLOT
-    F = (1 / air_mass).reshape(n_c, 1, 1, 1) * (
-        input_basis[0].reshape(1, n_inputs, 1, 1)
-        * input_basis[supply_co2_slot].reshape(1, 1, 1, n_inputs)
-        + input_basis[1].reshape(1, n_inputs, 1, 1)
-        * input_basis[make_up_co2_slot].reshape(1, 1, 1, n_inputs)
+    # the supply's and the make-up's terms sit in different rows (slots 0 and 1): summed, each stays exact
+    F = supply_mixing.reshape(n_c, 1, 1, 1) * (
+        input_basis[0].reshape(1, n_inputs, 1, 1) * input_basis[supply_co2_slot].reshape(1, 1, 1, n_inputs)
+    ) + (1 / air_mass).reshape(n_c, 1, 1, 1) * (
+        input_basis[1].reshape(1, n_inputs, 1, 1) * input_basis[make_up_co2_slot].reshape(1, 1, 1, n_inputs)
     )
 
     return A, B, C, D, E, F
@@ -327,6 +334,8 @@ class BuildingSpaceMassSystem(core.System):
     V = Parameter(100.0, lb=10.0, ub=1000.0, relative=(0.5, 2.0), doc="Air volume [m3]")
     G_occ = Parameter(5e-6, lb=1e-6, ub=1e-5, doc="CO2 generation per occupant [kg/s]")
     m_inf = Parameter(0.001, lb=1e-4, ub=0.01, relative=(0.2, 5.0), doc="Infiltration air flow [kg/s]")
+    eps_vent = Parameter(1.0, lb=0.1, ub=1.0,
+                         doc="Ventilation effectiveness: the share of the supply that mixes with the room's air [-]")
 
     #: ``indoorCO2`` publishes the CO2 state as it is (see
     #: :meth:`System.state_output_ports`).
@@ -390,7 +399,7 @@ class BuildingSpaceMassSystem(core.System):
         return mass_matrices(
             p["V"], p["G_occ"], p["m_inf"], self.n_c,
             make_up_co2_slot=MAKE_UP_CO2_SLOT, n_exchanges=self.n_exchanges, supply_co2=True,
-            infiltration_column=True,
+            infiltration_column=True, eps_vent=p.get("eps_vent"),
         )
 
     def derive(self, p, step_size):
