@@ -134,8 +134,16 @@ class TestPiecewiseLinearSystem(unittest.TestCase):
 
     def _y(self, x, Y=None):
         x = torch.as_tensor(x, dtype=torch.float64)
-        _, out = self.system.forward(None, {"x": x}, {"Y": self.system.Y.get() if Y is None else Y}, 600)
+        # p as the engine hands it over: the points' x (a tensor setting) with the parameters
+        p = {**self.system.value_setting_params(), "Y": self.system.Y.get() if Y is None else Y}
+        _, out = self.system.forward(None, {"x": x}, p, 600)
         return out["y"]
+
+    def test_the_points_x_move_with_the_system(self):
+        """X is a tensor setting: a buffer of the System, so it goes where the System goes (``to``)."""
+        self.assertEqual(self.system.value_setting_params()["X"].tolist(), [0.0, 1.0, 2.0])
+        self.system.to(dtype=torch.float32)
+        self.assertEqual(self.system.value_setting_params()["X"].dtype, torch.float32)
 
     def test_get_Y_within_range(self):
         """Linear between two points, constant beyond the first and last."""
@@ -223,23 +231,31 @@ class TestWeightedSumSystem(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._step(system, [1.0, 2.0, 3.0])
 
+    def test_a_model_saved_without_weights_sums_plainly(self):
+        """``weights=None``, as a model saved before the weights were a parameter holds it."""
+        self.assertAlmostEqual(self._step(WeightedSumSystem(weights=None, id="old"), [1.0, 5.0, 3.0]), 9.0)
+
     @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
     def test_the_compiled_forward_is_captured_without_a_host_copy(self):
-        """A step captured as a CUDA graph cannot copy from the host: the
-        weights are one tensor on the values' device, also when compiled."""
-        system = WeightedSumSystem(weights=[0.5, 0.25, 0.25], id="captured")
+        """A step captured as a CUDA graph cannot copy from the host: two sums
+        in one captured step, each reading its weights from its parameters,
+        already on the device."""
+        sums = (WeightedSumSystem(weights=[0.5, 0.25, 0.25], id="captured"),
+                WeightedSumSystem(weights=[1.0, 2.0, 3.0], id="captured_too"))
+        weights = [{"weights": s.weights.get().to("cuda")} for s in sums]
 
         def step(values):
-            return system.forward(None, {"inputs": values}, None, 600.0)[1]["value"]
+            return tuple(s.forward(None, {"inputs": values}, w, 600.0)[1]["value"] for s, w in zip(sums, weights))
 
         compiled = torch.compile(step, fullgraph=True, dynamic=False)
-        values = torch.tensor([[1.0, 5.0, 3.0], [2.0, 2.0, 2.0]], device="cuda")
+        values = torch.tensor([[1.0, 5.0, 3.0], [2.0, 2.0, 2.0]], device="cuda", dtype=torch.float64)
         compiled(values)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             out = compiled(values)
         graph.replay()
-        torch.testing.assert_close(out.cpu(), torch.tensor([2.5, 2.0]))
+        torch.testing.assert_close(out[0].cpu(), torch.tensor([2.5, 2.0], dtype=torch.float64))
+        torch.testing.assert_close(out[1].cpu(), torch.tensor([20.0, 12.0], dtype=torch.float64))
 
     def test_forward_keeps_batch_dims(self):
         system = WeightedSumSystem(weights=[1.0, 2.0], id="batched")
@@ -250,9 +266,18 @@ class TestWeightedSumSystem(unittest.TestCase):
             step_size=[600],
         )
         vals = torch.tensor([[[1.0, 1.0], [2.0, 3.0]]], dtype=torch.float64)  # (n_s=1, n_c=2, n_v=2)
-        _, outs = system.forward(None, {"inputs": vals}, {}, 600)
+        _, outs = system.forward(None, {"inputs": vals}, {"weights": system.weights.get()}, 600)
         self.assertEqual(tuple(outs["value"].shape), (1, 2))
         self.assertEqual(outs["value"].tolist(), [[3.0, 8.0]])
+
+    def test_copies_weights_on_their_rows(self):
+        """Two copies, each with its own weights, on the rows of two
+        simulations (the copies fastest): each row takes its copy's weights."""
+        system = WeightedSumSystem(id="rows")
+        weights = torch.tensor([1.0, 2.0, 10.0, 20.0], dtype=torch.float64)  # copy 0: (1, 2); copy 1: (10, 20)
+        vals = torch.tensor([[1.0, 1.0], [1.0, 1.0], [2.0, 2.0], [2.0, 2.0]], dtype=torch.float64)
+        _, outs = system.forward(None, {"inputs": vals}, {"weights": weights}, 600)
+        self.assertEqual(outs["value"].tolist(), [3.0, 30.0, 6.0, 60.0])
 
 
 class TestOnOffSystem(unittest.TestCase):
