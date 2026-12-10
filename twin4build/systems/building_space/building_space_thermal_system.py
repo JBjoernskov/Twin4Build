@@ -260,7 +260,9 @@ class BuildingSpaceThermalSystem(core.System):
     supplyAirTemperature = Input(doc="Supply air temperature [degC]")
     globalIrradiation = Input(doc="Solar irradiation [W/m2]")
     numberOfPeople = Input(doc="Number of occupants")
-    heatGain = Input(doc="Space heater heat input [W]")
+    heatGain = Input(
+        size="wired", doc="Heat input of the space heaters [W], one slot per heater (all of it into the air)"
+    )
     makeUpAirTemperature = Input(
         default=outdoorTemperature, doc="Temperature of the make-up air [degC]; unwired: outdoor air"
     )
@@ -288,6 +290,23 @@ class BuildingSpaceThermalSystem(core.System):
     eta_inf = Parameter(
         0.0, lb=0.0, ub=1.0, doc="Share of the indoor-outdoor difference the outdoor air has recovered [-]"
     )
+
+    @property
+    def n_heaters(self) -> int:
+        """The heat slots: one per connected space heater (19 Nov 2026: a room whose emitters sit on two heating
+        circuits has a heater per circuit; until then the port took one), at least one, so a room without a heater
+        keeps the layout it always had (the slot reads 0 while nothing feeds it)."""
+        return max(1, int(self.input["heatGain"]._n_v or 0))
+
+    @n_heaters.setter
+    def n_heaters(self, n: int) -> None:
+        # The width of a model stepped on its own (wiring gives it otherwise).
+        self.input["heatGain"]._n_v = int(n)
+
+    @property
+    def MAKE_UP_TEMPERATURE_SLOT(self) -> int:
+        """The slot of ``makeUpAirTemperature`` in ``u``: after the six base inputs and the heaters' slots."""
+        return 6 + self.n_heaters
 
     @property
     def n_walls(self) -> int:
@@ -359,19 +378,17 @@ class BuildingSpaceThermalSystem(core.System):
     #: :meth:`System.state_output_ports`).
     STATE_OUTPUT_PORTS = {"indoorTemperature": 0}
 
-    #: Base slot of ``makeUpAirTemperature`` in ``u`` (after ``heatGain``).
-    MAKE_UP_TEMPERATURE_SLOT = 7
-
     def _ss_layout(self):
         """Port <-> matrix index map, mirroring :meth:`forward` exactly.
 
         ``u = [outdoorTemperature, supplyAirFlowRate, exhaustAirFlowRate,
-        supplyAirTemperature, globalIrradiation, numberOfPeople, heatGain,
-        makeUpAirTemperature, wallHeatGain x n_walls, exchangeHeatGain x
-        n_exchanges, plugLoad, infiltrationAirFlowRate]`` (the exhaust slot
-        holds the make-up flow after :meth:`_ss_transform_inputs`); output
-        rows are the observed states.  Valid once the ports are sized (needs
-        ``n_walls`` and ``n_exchanges``).
+        supplyAirTemperature, globalIrradiation, numberOfPeople, heatGain x
+        n_heaters, makeUpAirTemperature, wallHeatGain x n_walls,
+        exchangeHeatGain x n_exchanges, plugLoad, infiltrationAirFlowRate]``
+        (the exhaust slot holds the make-up flow after
+        :meth:`_ss_transform_inputs`); output rows are the observed states.
+        Valid once the ports are sized (needs ``n_heaters``, ``n_walls`` and
+        ``n_exchanges``).
         """
         u = [
             ("outdoorTemperature", 1),
@@ -380,9 +397,10 @@ class BuildingSpaceThermalSystem(core.System):
             ("supplyAirTemperature", 1),
             ("globalIrradiation", 1),
             ("numberOfPeople", 1),
-            ("heatGain", 1),
-            ("makeUpAirTemperature", 1),
         ]
+        if self.n_heaters > 0:
+            u.append(("heatGain", self.n_heaters))
+        u.append(("makeUpAirTemperature", 1))
         if self.n_walls > 0:
             u.append(("wallHeatGain", self.n_walls))
         if self.n_exchanges > 0:
@@ -437,8 +455,10 @@ class BuildingSpaceThermalSystem(core.System):
         if p is None:
             p = {name: getattr(self, name).get() for name in self.PARAM_NAMES}
         n_states = 2  # air and wall temperature
-        # the eight base inputs, the walls, the openings, the plug load, the infiltration
-        n_inputs = 10 + self.n_walls + self.n_exchanges
+        # the six base inputs, the heaters, the make-up temperature, the walls, the openings, the plug load, the
+        # infiltration
+        n_heaters = self.n_heaters
+        n_inputs = 9 + n_heaters + self.n_walls + self.n_exchanges
 
         # Parameter values, shape (n_c_param,); may be 1 even when self.n_c > 1
         # (batched components share identical params).
@@ -469,9 +489,12 @@ class BuildingSpaceThermalSystem(core.System):
             dim=1,
         )
 
-        # Base slots: [T_out, m_sup, m_mu, T_sup, irradiation, N, Q_heat, T_mu]
-        air_inputs = [air_outdoor, zero, zero, zero, f_air / C_air, Q_occ_gain / C_air, 1 / C_air, zero]
-        wall_inputs = [wall_outdoor, zero, zero, zero, f_wall / C_wall, zero, zero, zero]
+        # Base slots: [T_out, m_sup, m_mu, T_sup, irradiation, N, Q_heat x n_heaters, T_mu]: every heater's heat
+        # into the air
+        air_inputs = [air_outdoor, zero, zero, zero, f_air / C_air, Q_occ_gain / C_air] + [1 / C_air] * n_heaters
+        air_inputs.append(zero)
+        wall_inputs = [wall_outdoor, zero, zero, zero, f_wall / C_wall, zero] + [zero] * n_heaters
+        wall_inputs.append(zero)
         air_inputs.extend([1 / C_air] * self.n_walls)
         wall_inputs.extend([zero] * self.n_walls)
         # the openings' heat flows and the plug load: heat into the air node
@@ -490,8 +513,9 @@ class BuildingSpaceThermalSystem(core.System):
         # Balanced ventilation (see air_balance.py): slot 1 is the supply
         # flow, slot 2 the make-up flow max(m_exh - m_sup, 0).  Each entering
         # stream displaces room air at T_i (E) and brings heat at its own
-        # temperature (F): supply at T_sup (slot 3), make-up at T_mu (slot 7,
-        # the outdoor temperature unless makeUpAirTemperature is wired).
+        # temperature (F): supply at T_sup (slot 3), make-up at T_mu (the slot
+        # after the heaters', the outdoor temperature unless
+        # makeUpAirTemperature is wired).
         input_basis = torch.eye(n_inputs, dtype=dt, device=dev)
         state_basis = torch.eye(n_states, dtype=dt, device=dev)
         u_supply_flow = input_basis[1]
@@ -548,10 +572,15 @@ class BuildingSpaceThermalSystem(core.System):
             inputs["supplyAirTemperature"],
             inputs["globalIrradiation"],
             inputs["numberOfPeople"],
-            inputs["heatGain"],
-            inputs["makeUpAirTemperature"],
         ]
-        u = torch.stack(cols, dim=-1)  # (n_c, 8)
+        u = torch.stack(cols, dim=-1)  # (n_c, 6)
+        heat = inputs.get("heatGain")
+        if heat is None or (heat.dim() == u.dim() and heat.shape[-1] == 0):
+            heat = torch.zeros_like(u[..., :1]).expand(*u.shape[:-1], self.n_heaters)  # no heater: no heat
+        elif heat.dim() < u.dim():
+            heat = heat.unsqueeze(-1)
+        u = torch.cat([u, heat], dim=-1)
+        u = torch.cat([u, inputs["makeUpAirTemperature"].unsqueeze(-1)], dim=-1)
         if self.n_walls > 0:
             u = torch.cat([u, inputs["wallHeatGain"]], dim=-1)
         if self.n_exchanges > 0:
