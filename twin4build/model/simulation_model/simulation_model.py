@@ -179,26 +179,34 @@ def _slot_or_zero(index) -> int:
     return int(index.item()) if hasattr(index, "item") else int(index)
 
 
+#: Seconds a parameter file's replace is retried while the target is held open (Windows).
+_REPLACE_PATIENCE = 10.0
+
+
 def _write_parameter_file(filename: str, text: str) -> None:
     """Write a component's parameter file atomically: a temporary file beside it, then ``os.replace``.
 
     Another process loading the same saved model reads either the old file or the new one, never one truncated by
     ``open(filename, "w")`` (``json.decoder.JSONDecodeError`` in ``_load_parameters`` when two processes loaded one
     model at once).  The temporary file is created with mode 0o666 under the umask, as ``open`` creates a file.
+    On Windows ``os.replace`` fails while another handle holds the target open; a reader holds a parameter file only
+    while it reads it, so the replace is retried with short pauses for up to ``_REPLACE_PATIENCE`` seconds.
     """
     temporary = f"{filename}.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp"
     handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:
         with os.fdopen(handle, "w") as f:
             f.write(text)
-        for attempt in range(5):
+        deadline, pause = time.monotonic() + _REPLACE_PATIENCE, 0.001
+        while True:
             try:
                 os.replace(temporary, filename)
                 return
             except PermissionError:  # Windows: the target held open by a reader for a moment
-                if attempt == 4:
+                if time.monotonic() >= deadline:
                     raise
-                time.sleep(0.2 * (attempt + 1))
+                time.sleep(pause)
+                pause = min(2 * pause, 0.05)
     finally:
         if os.path.exists(temporary):
             os.remove(temporary)

@@ -7,6 +7,7 @@ import os
 import stat
 import tempfile
 import threading
+import time
 import unittest
 
 import twin4build as tb
@@ -82,10 +83,15 @@ class TestAtomicParameterFile(unittest.TestCase):
                         pass
                     except ValueError as error:
                         failures.append(error)
+                    if os.name == "nt":  # a reader that never lets go leaves Windows no moment to replace the file
+                        time.sleep(0.001)
 
             def write(k):
-                for i in range(200):
-                    _write_parameter_file(path, json.dumps({"k": k, "i": i, "pad": "x" * 50000}))
+                try:
+                    for i in range(200):
+                        _write_parameter_file(path, json.dumps({"k": k, "i": i, "pad": "x" * 50000}))
+                except Exception as error:  # a writer that gives up fails the test, not only its thread
+                    failures.append(error)
 
             reader = threading.Thread(target=read)
             writers = [threading.Thread(target=write, args=(k,)) for k in range(2)]
