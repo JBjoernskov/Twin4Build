@@ -680,12 +680,12 @@ class DiscreteStatespaceSystem(core.System):
 
     REMOVED_ATTRIBUTES = _GONE
 
-    A = Setting(convert=_matrix, doc="The state matrix, (n, n)")
-    B = Setting(convert=_matrix, doc="The input matrix, (n, m)")
-    C = Setting(convert=_matrix, doc="The output matrix, (p, n)")
-    D = Setting(None, convert=_matrix, doc="The feedthrough matrix, (p, m); absent: zeros")
-    E = Setting(None, convert=_matrix, doc="The state-input coupling, (m, n, n); absent: none")
-    F = Setting(None, convert=_matrix, doc="The input-input coupling, (m, n, m); absent: none")
+    A = Setting(convert=_matrix, tensor=True, doc="The state matrix, (n, n)")
+    B = Setting(convert=_matrix, tensor=True, doc="The input matrix, (n, m)")
+    C = Setting(convert=_matrix, tensor=True, doc="The output matrix, (p, n)")
+    D = Setting(None, convert=_matrix, tensor=True, doc="The feedthrough matrix, (p, m); absent: zeros")
+    E = Setting(None, convert=_matrix, tensor=True, doc="The state-input coupling, (m, n, n); absent: none")
+    F = Setting(None, convert=_matrix, tensor=True, doc="The input-input coupling, (m, n, m); absent: none")
     x0 = Setting(None, convert=_initial_state, doc="The initial state: one number, or one per state entry")
     u = Input(size="wired", doc="The input, one slot per column of B")
     y = Output(size=C, doc="The output, one slot per row of C")
@@ -720,14 +720,16 @@ class DiscreteStatespaceSystem(core.System):
         """One zero-order-hold step (:func:`bilinear_onestep`): the next state and its output."""
         u = inputs["u"]
 
-        def matrix(value):
-            return None if value is None else torch.as_tensor(value, dtype=u.dtype, device=u.device)
+        def matrix(name):
+            # from p: tensor settings the engine put on the step's device, never made from the settings here
+            value = p.get(name)
+            return None if value is None else value.to(dtype=u.dtype)
 
-        A, B, C = matrix(self.A), matrix(self.B), matrix(self.C)
-        D = matrix(self.D)
+        A, B, C = matrix("A"), matrix("B"), matrix("C")
+        D = matrix("D")
         if D is None:
             D = torch.zeros((C.shape[0], B.shape[1]), dtype=u.dtype, device=u.device)
-        x_next, y = bilinear_onestep(A, B, C, D, matrix(self.E), matrix(self.F), x, u, step_size)
+        x_next, y = bilinear_onestep(A, B, C, D, matrix("E"), matrix("F"), x, u, step_size)
         return x_next, {"y": y}
 
     @classmethod

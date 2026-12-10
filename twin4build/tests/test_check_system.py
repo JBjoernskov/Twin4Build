@@ -7,8 +7,9 @@ Covered:
 1. every System class of the package has an example here, or a reason it
    has none;
 2. every example passes ``check_system``;
-3. ``check_system`` fails a System whose gradient is not finite, and one
-   given while it is part of a model;
+3. ``check_system`` fails a System whose gradient is not finite, one whose
+   step makes a tensor from host data, and one given while it is part of a
+   model;
 4. no System class of the package writes its own ``do_step`` or
    ``initialize`` (decision 1), except the ones not converted yet, a list
    that only shrinks.
@@ -214,7 +215,7 @@ def examples(directory):
         ToDegKFromDegC: (ToDegKFromDegC(id="to_k"), {"C": 20.0}),
         tb.ValveSystem: (tb.ValveSystem(id="valve"), {"valvePosition": 0.4}),
         tb.WallSystem: (tb.WallSystem(id="wall"), {"temperatureA": 20.0, "temperatureB": 5.0}),
-        tb.WeightedSumSystem: (tb.WeightedSumSystem(id="sum"), {"inputs": [1.0, 2.0]}),
+        tb.WeightedSumSystem: (tb.WeightedSumSystem(id="sum", weights=[0.5, 2.0]), {"inputs": [1.0, 2.0]}),
     }
 
 
@@ -293,10 +294,26 @@ class FragileSystem(core.System):
         return x, {"y": torch.sqrt(torch.abs(inputs["u"] - p["a"]))}
 
 
+class HostConstantSystem(core.System):
+    """``y = c u`` with ``c`` a number the step turns into a tensor: on a GPU
+    a copy from the host at every step."""
+
+    u = Input()
+    y = Output()
+
+    def forward(self, x, inputs, p, step_size):
+        c = torch.as_tensor([2.0], dtype=inputs["u"].dtype, device=inputs["u"].device)
+        return x, {"y": inputs["u"] * c.reshape(())}
+
+
 class TestCheckSystemFails(unittest.TestCase):
     def test_a_gradient_that_is_not_finite_fails(self):
         with self.assertRaisesRegex(AssertionError, "not finite"):
             check_system(FragileSystem(id="fragile"), {"u": 1.0})
+
+    def test_a_step_that_makes_a_tensor_from_host_data_fails(self):
+        with self.assertRaisesRegex(AssertionError, "a step makes a tensor from host data"):
+            check_system(HostConstantSystem(id="host_constant"), {"u": 1.0})
 
     def test_a_system_of_a_model_is_refused(self):
         model = tb.Model(id="check_system_wired")
