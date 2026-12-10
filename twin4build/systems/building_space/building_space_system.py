@@ -96,7 +96,7 @@ class BuildingSpaceSystem(core.System):
     #: path at the source's parameter object in :meth:`initialize`, the
     #: functional ones by key in :meth:`_resolve_sub_params` and
     #: ``FusedStateSpaceSystem``).
-    SHARED_UNIT_PARAMS = {"thermal.m_inf": "mass.m_inf"}
+    SHARED_UNIT_PARAMS = {"thermal.m_inf": "mass.m_inf", "thermal.eps_vent": "mass.eps_vent"}
 
     #: The old names of the children's values (removed in 2.1).
     DEPRECATED_KEYWORDS = {"thermal_kwargs": "thermal", "mass_kwargs": "mass"}
@@ -112,7 +112,9 @@ class BuildingSpaceSystem(core.System):
     supplyAirTemperature = Input(doc="Supply air temperature [degC]")
     globalIrradiation = Input(doc="Solar irradiation [W/m2]")
     numberOfPeople = Input(doc="Number of occupants")
-    heatGain = Input(doc="Space heater heat input [W]")
+    heatGain = Input(
+        size="wired", doc="Heat input of the space heaters [W], one slot per heater (all of it into the air)"
+    )
     makeUpAirTemperature = Input(
         default=outdoorTemperature, doc="Temperature of the make-up air [degC]; unwired: outdoor air"
     )
@@ -130,6 +132,11 @@ class BuildingSpaceSystem(core.System):
     wallTemperature = Output(init=20.0, doc="Exterior wall temperature [degC]")
     surplusAirFlowRate = Output(doc="Supply in excess of the exhaust [kg/s]")
     makeUpAirFlowRate = Output(doc="Exhaust in excess of the supply, made up through the envelope [kg/s]")
+    exhaustAirTemperature = Output(
+        init=20.0,
+        doc="Temperature of the air the room's extract draws [degC]: the room's air, with the short-circuited share "
+            "of the supply (1 - mass.eps_vent) at the supply temperature (from the thermal subsystem)",
+    )
     indoorCO2 = Output(init=400.0, doc="Indoor CO2 concentration [ppmv]")
     thermal = Child(BuildingSpaceThermalSystem)
     mass = Child(BuildingSpaceMassSystem)

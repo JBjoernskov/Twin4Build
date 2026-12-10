@@ -268,9 +268,9 @@ class TestThermalMakeUpPort(unittest.TestCase):
 
 
 class TestOutdoorAirRecovery(TestThermalMakeUpPort):
-    """``eta_inf``: the outdoor air arrives at ``T_o + eta (T_i - T_o)`` -- the infiltration and an outdoor make-up
-    stream carry ``1 - eta`` of their heat; a make-up stream from a neighbouring zone (``makeUpAirTemperature``
-    wired) is not touched."""
+    """``eta_inf``: an outdoor make-up stream arrives at ``T_o + eta (T_i - T_o)`` and carries ``1 - eta`` of its
+    heat; the infiltration is new outdoor air and carries all of it; a make-up stream from a neighbouring zone
+    (``makeUpAirTemperature`` wired) is not touched."""
 
     def setUp(self):
         super().setUp()
@@ -303,10 +303,16 @@ class TestOutdoorAirRecovery(TestThermalMakeUpPort):
         self.assertFalse(self.wired_zone._make_up_is_outdoor_air())
 
     @_exact
-    def test_full_recovery_removes_the_outdoor_air_heat(self):
-        # eta 1: neither the infiltration nor the outdoor make-up stream (0.08 kg/s) carries heat -- as no
-        # infiltration and an exhaust that the supply covers
-        self.assertAlmostEqual(self._with(1.0, 0.01, 0.1, 0.18), self._with(0.0, 0.0, 0.1, 0.1), places=12)
+    def test_full_recovery_removes_the_make_up_heat(self):
+        # eta 1: the outdoor make-up stream (0.08 kg/s) carries no heat -- as an exhaust that the supply covers;
+        # the infiltration still carries its heat
+        self.assertAlmostEqual(self._with(1.0, 0.01, 0.1, 0.18), self._with(0.0, 0.01, 0.1, 0.1), places=12)
+
+    @_exact
+    def test_the_infiltration_carries_its_full_heat(self):
+        # no make-up stream (the supply covers the exhaust): eta changes nothing
+        self.assertAlmostEqual(self._with(1.0, 0.01, 0.1, 0.1), self._with(0.0, 0.01, 0.1, 0.1), places=12)
+        self.assertLess(self._with(1.0, 0.01, 0.1, 0.1), self._with(1.0, 0.0, 0.1, 0.1))  # and it cools
 
     def test_recovery_warms_monotonically(self):
         cold, half, full = (self._with(eta, 0.01, 0.1, 0.18) for eta in (0.0, 0.5, 1.0))
@@ -315,10 +321,10 @@ class TestOutdoorAirRecovery(TestThermalMakeUpPort):
 
     @_exact
     def test_a_wired_make_up_stream_is_not_touched(self):
-        # wired: only the infiltration takes the factor
+        # wired: nothing takes the factor
         self.assertAlmostEqual(
             self._with(1.0, 0.01, 0.1, 0.18, make_up=22.0, wired=True),
-            self._with(0.0, 0.0, 0.1, 0.18, make_up=22.0, wired=True),
+            self._with(0.0, 0.01, 0.1, 0.18, make_up=22.0, wired=True),
             places=12,
         )
 
