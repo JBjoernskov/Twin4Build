@@ -386,7 +386,23 @@ class FunctionalSimulationSession:
         return t.reshape(-1)
 
     def record_exogenous_inputs(self):
-        """Build exogenous tape and initial feedback without an object-graph timestep."""
+        """Build exogenous tape and initial feedback without an object-graph timestep.
+
+        A recording is cached for the next simulation, but only while the run starts from the same state: the
+        cached ``y0`` is the components' initial state (and the initial feedback derived from it) at the time of
+        recording.  A state set since (:meth:`SimulationModel.set_state`, applied at ``initialize``) changes the
+        components' initial state, so the cache is dropped and the inputs are recorded again (24 Nov 2026: a cyclic
+        spin-up that fed each period's end state back as the next start re-ran from the first start every time)."""
+        if self.cached_recording is not None:
+            cached_y0 = self.cached_recording[0]
+            state_now = torch.stack([self.layout.gather(p) for p in range(self.n_periods)])
+            n_state = state_now.shape[1]
+            same_start = cached_y0.shape[1] >= n_state and torch.equal(
+                state_now.to(device=cached_y0.device, dtype=cached_y0.dtype), cached_y0[:, :n_state]
+            )
+            if not same_start:
+                self.cached_recording = None
+                self.cached_public_histories = ()
         if self.cached_recording is not None:
             self.recording_cache_hit = True
             self.recording_cache_hits += 1

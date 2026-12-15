@@ -111,6 +111,42 @@ class TestSimulatorExecutionMode(unittest.TestCase):
         ].history().detach().clone()
         np.testing.assert_allclose(second.cpu(), first.cpu(), rtol=1e-5, atol=1e-4)
 
+    def test_a_state_set_since_invalidates_exogenous_recording(self):
+        """The cached recording holds the run's initial state: a state set since (set_state, applied at
+        initialize) must start the next simulation, not the recorded one (24 Nov 2026: a cyclic spin-up fed each
+        period's end state back as the next start and re-ran from the first start every time). An unchanged
+        state still reuses the recording."""
+        start = EXAMPLE_START[0]
+        model = load_model()
+        simulator = tb.Simulator(model, execution_mode="functional")
+        kwargs = {
+            "start_time": start,
+            "end_time": start + datetime.timedelta(hours=1),
+            "step_size": 1200,
+            "show_progress_bar": False,
+        }
+
+        def first_temperature():
+            history = model.components["office"].output["indoorTemperature"].history()
+            return float(history.reshape(history.shape[0], -1)[0, 0])
+
+        simulator.simulate(**kwargs)
+        declared = first_temperature()
+        simulator.simulate(**kwargs)
+        self.assertTrue(simulator._exogenous_recording_cache_hit)
+
+        size = int(model.components["office"].get_state().shape[-1])
+        warm = [float("nan")] * size
+        warm[0] = 30.0  # the air: far from the declared start
+        model.set_state({"office": warm})
+        simulator.simulate(**kwargs)
+        self.assertFalse(simulator._exogenous_recording_cache_hit)
+        self.assertGreater(first_temperature(), declared + 2.0)
+
+        simulator.simulate(**kwargs)  # the same set state: the new recording is reused
+        self.assertTrue(simulator._exogenous_recording_cache_hit)
+        self.assertGreater(first_temperature(), declared + 2.0)
+
     def test_changed_period_invalidates_exogenous_recording(self):
         start = EXAMPLE_START[0]
         simulator = tb.Simulator(load_model(), execution_mode="functional")
