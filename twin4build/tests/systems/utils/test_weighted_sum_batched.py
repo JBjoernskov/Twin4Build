@@ -57,12 +57,13 @@ class TestWeightedSumBatched(unittest.TestCase):
         meta, i_c = model._component_to_meta[sum_id]
         return batched.components[meta.id].output["value"].history(i_c=i_c).reshape(-1).detach().cpu()
 
-    def test_differently_weighted_sums_keep_their_weights(self):
-        # Two sums of one shape but different weights (an area-weighted overheating and underheating) must not
-        # share a meta: a meta is built with its constructor's arguments, and without the weights it sums plainly.
+    def test_differently_weighted_sums_batch_and_keep_their_weights(self):
+        # Two sums of one shape but different weights (an area-weighted overheating and underheating): the weights
+        # are a parameter, one value per slot of each copy, so the two batch into one meta like copies with
+        # different parameter values, and each sums with its own weights.
         weights_a, weights_b = [0.5, 0.3, 0.2], [0.1, 0.1, 0.8]
         reference, model, batched = self._two_sums(weights_a, weights_b, "wsum_two")
-        self.assertIsNot(model._component_to_meta["sum_a"][0], model._component_to_meta["sum_b"][0])
+        self.assertIs(model._component_to_meta["sum_a"][0], model._component_to_meta["sum_b"][0])
         for sum_id, weights in (("sum_a", weights_a), ("sum_b", weights_b)):
             expected = sum(w * history(reference, f"Zone{k}", "indoorTemperature") for k, w in enumerate(weights))
             torch.testing.assert_close(self._value(model, batched, sum_id), expected, rtol=1e-6, atol=1e-6)

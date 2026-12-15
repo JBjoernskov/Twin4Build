@@ -272,17 +272,26 @@ class Setting(Declaration):
             so; any other setting is a *value setting*: batched copies may hold
             different values, and ``forward`` reads it from ``p``, one value
             per copy (``p["is_reverse"]``).
+        tensor: The setting holds numbers ``forward`` computes with (the
+            points of a curve, a matrix): ``forward`` reads it from ``p`` as a
+            tensor, which the engine puts on the step's device once, before
+            the run, like the parameters; a step never makes it from the
+            setting's numbers (on a GPU a copy from the host at every step,
+            which a step captured as a CUDA graph cannot do).  Structural:
+            batched copies share it.  ``None`` stays out of ``p``.
         doc: What the setting chooses.
     """
 
     kind = "setting"
 
-    def __init__(self, default=REQUIRED, convert=None, save: bool = True, structural: bool = False, doc: str = ""):
+    def __init__(self, default=REQUIRED, convert=None, save: bool = True, structural: bool = False,
+                 tensor: bool = False, doc: str = ""):
         super().__init__(doc)
         self.default = default
         self.convert = convert
         self.save = save
-        self.structural = bool(structural)
+        self.tensor = bool(tensor)
+        self.structural = bool(structural) or self.tensor
 
 
 class Child(Declaration):

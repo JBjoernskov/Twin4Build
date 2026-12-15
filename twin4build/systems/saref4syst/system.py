@@ -32,6 +32,10 @@ from twin4build.utils.state_marker import StateMarker
 #: Per class, its value settings (see :meth:`System.value_settings`).
 _VALUE_SETTINGS: dict = {}
 
+#: The prefix of the buffer that holds a tensor setting's numbers (see
+#: :meth:`System.value_setting_params`).
+_TENSOR_SETTING = "_tensor_setting_"
+
 
 def _setting_reader(name: str):
     """A state's ``init_fn`` reading its initial value from the setting ``name``
@@ -466,6 +470,12 @@ class System(nn.Module, metaclass=SystemMeta):
             if registered is not None and name in registered and value is not None and not isinstance(value, kind):
                 del registered[name]
         super().__setattr__(name, value)
+        if setting is not None and getattr(setting, "tensor", False) and "_buffers" in self.__dict__:
+            # a tensor setting's numbers as a buffer: moved with the System (``to``), never saved (the setting is)
+            tensor = None if value is None else (
+                value.detach().clone() if isinstance(value, torch.Tensor) else torch.as_tensor(value, dtype=tps.float_dtype())
+            )
+            self.register_buffer(_TENSOR_SETTING + name, tensor, persistent=False)
 
     # -- Declared Systems (ADR 0001) ------------------------------------------
 
@@ -632,9 +642,20 @@ class System(nn.Module, metaclass=SystemMeta):
         _VALUE_SETTINGS[cls] = names
         return names
 
+    @classmethod
+    def tensor_settings(cls) -> tuple:
+        """The settings declared ``tensor=True``: numbers ``forward`` computes
+        with, read from ``p`` as one tensor (batched copies share it)."""
+        if not getattr(cls, "_is_declared", False):
+            return ()
+        return tuple(name for name, decl in cls._declarations["setting"].items() if getattr(decl, "tensor", False))
+
     def value_setting_params(self) -> dict:
         """The value settings as ``forward`` reads them in ``p``: a tensor, one
-        value per copy on a batched System."""
+        value per copy on a batched System; and the tensor settings
+        (:meth:`tensor_settings`), one tensor each (a buffer of the System,
+        where the System is), absent while ``None``.  The engine puts them on
+        the step's device once, before the run."""
         out = {}
         for name in type(self).value_settings():
             value = getattr(self, name)
@@ -644,6 +665,10 @@ class System(nn.Module, metaclass=SystemMeta):
                 out[name] = torch.tensor(value)
             else:
                 out[name] = torch.tensor(float(value), dtype=tps.float_dtype())
+        for name in type(self).tensor_settings():
+            value = self._buffers.get(_TENSOR_SETTING + name)
+            if value is not None:
+                out[name] = value
         return out
 
     def _setting_size(self, name: str) -> int:

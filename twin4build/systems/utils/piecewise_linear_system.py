@@ -34,7 +34,7 @@ class PiecewiseLinearSystem(core.System):
         "Y_bounds": "give the range with the run's variable: tb.Variable(curve.Y, lb=..., ub=...)",
     }
 
-    X = Setting(REQUIRED, convert=_increasing, doc="The x of the points, increasing")
+    X = Setting(REQUIRED, convert=_increasing, tensor=True, doc="The x of the points, increasing")
     x = Input(doc="The value to look up")
     y = Output(doc="y(x)")
     Y = Parameter(REQUIRED, size=X, doc="The y of the points, one per x")
@@ -62,5 +62,5 @@ class PiecewiseLinearSystem(core.System):
 
     def forward(self, x, inputs, p, step_size):
         """Stateless: the curve at the input, each copy on its own points."""
-        u = inputs["x"]
-        return x, {"y": self.interpolate(u, torch.as_tensor(self.X, dtype=u.dtype, device=u.device), p["Y"])}
+        # X from p: a tensor setting the engine put on the step's device, never made from the setting here
+        return x, {"y": self.interpolate(inputs["x"], p["X"], p["Y"])}

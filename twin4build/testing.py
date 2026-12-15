@@ -18,11 +18,13 @@ import copy
 import datetime
 import os
 import shutil
+import traceback
 from typing import Any, Dict, Optional
 
 # Third party imports
 import numpy as np
 import torch
+from torch.overrides import TorchFunctionMode
 
 # Local application imports
 import twin4build.systems as systems
@@ -80,6 +82,12 @@ def check_system(
       outputs of the same two copies stepped separately;
     - the gradient of each output with respect to each parameter is finite
       (a data source's series is known before the run: not checked);
+    - once warmed up (one rollout first, as before a CUDA graph is
+      captured), the functional engine's steps make no tensor from host data
+      on a device (``torch.tensor``, ``torch.as_tensor`` or ``torch.asarray``
+      of anything but a tensor, given a ``device``): on a GPU that is a copy
+      from the host at every step, which a step captured as a CUDA graph
+      cannot do (a data source is not stepped: not checked);
     - on a machine with CUDA, the System steps there as on the CPU.
 
     Args:
@@ -97,7 +105,7 @@ def check_system(
     if system.connects_at or system.connected_through:
         raise ValueError(f"check_system takes a System that is not part of a model; '{system.id}' is wired")
     inputs = dict(inputs or {})
-    copies = [copy.deepcopy(system) for _ in range(5)]
+    copies = [copy.deepcopy(system) for _ in range(6)]
     check = _Check(system, inputs, steps, step_size, rtol, atol)
     try:
         check.deepcopy_shares_nothing(system, copies[0])
@@ -109,6 +117,7 @@ def check_system(
         check.save_and_reload(original, system, reference)
         check.batched(copies[1], copies[2])
         check.gradients(copies[3])
+        check.no_host_data_in_steps(copies[5])
         if torch.cuda.is_available():
             check.cuda(copies[4], reference)
     finally:
@@ -228,17 +237,17 @@ class _Check:
             got = {name: _values(port, i_c) for name, port in meta.output.items()}
             self.same(got, outputs, "two copies batched differ from the copies stepped separately")
 
-    def gradients(self, system):
-        paths = _parameters(system)
-        if not paths or self.cls._is_data_source():
-            return  # a data source's series is known before the run: nothing steps it
-        model = self.model(system, "gradients")
+    def _functional(self, system, label):
+        """``system``'s model built for the functional engine with every value
+        of every parameter in theta (a curve's points, one each): the
+        simulator, the functional model, its recorded tape, theta and each
+        theta entry's parameter path."""
+        model = self.model(system, label)
         end = START + datetime.timedelta(seconds=self.steps * self.step_size)
         model.initialize([START], [end], [self.step_size])
         simulator = Simulator(model, execution_mode="functional")
-        # theta: every value of every parameter (a curve's points, one each)
         spec, values, names = [], [], []
-        for path in paths:
+        for path in _parameters(system):
             value = rgetattr(system, path).get().detach().reshape(-1).to(tps.float_dtype())
             n = system.values_per_copy(path)
             spec.append((system, path, len(values) if n == 1 else list(range(len(values), len(values) + n))))
@@ -250,7 +259,14 @@ class _Check:
             step_size=[self.step_size],
         )
         tape = simulator.record_exogenous_inputs(functional, [START], [end], [self.step_size], layout=layout)
-        theta = torch.stack(values).requires_grad_(True)
+        theta = torch.stack(values) if values else torch.zeros(0, dtype=tps.float_dtype())
+        return simulator, functional, tape, theta, names
+
+    def gradients(self, system):
+        if not _parameters(system) or self.cls._is_data_source():
+            return  # a data source's series is known before the run: nothing steps it
+        simulator, functional, tape, theta, names = self._functional(system, "gradients")
+        theta = theta.requires_grad_(True)
         out = simulator.rollout_functional(functional, tape.Y0[0], theta, tape.exogenous_tape[0], transform_mode=True)
         columns = out.reshape(out.shape[0], -1)
         for j in range(columns.shape[1]):
@@ -258,6 +274,22 @@ class _Check:
             if grad is not None and not bool(torch.isfinite(grad).all()):
                 bad = sorted({p for p, g in zip(names, grad) if not bool(torch.isfinite(g))})
                 raise AssertionError(f"{self.name}: output column {j} has a gradient that is not finite in {bad}")
+
+    def no_host_data_in_steps(self, system):
+        if self.cls._is_data_source():
+            return  # a data source's series is known before the run: nothing steps it
+        simulator, functional, tape, theta, _ = self._functional(system, "host_data")
+
+        def rollout():
+            simulator.rollout_functional(functional, tape.Y0[0], theta, tape.exogenous_tape[0], transform_mode=True)
+
+        rollout()  # the warm-up: what the engine builds once and keeps is built here
+        with _HostData() as watch:
+            rollout()
+        assert not watch.calls, (
+            f"{self.name}: a step makes a tensor from host data on a device (a copy from the host at every step "
+            f"on a GPU, which a step captured as a CUDA graph cannot do): " + "; ".join(sorted(set(watch.calls)))
+        )
 
     def cuda(self, system, reference):
         got = self.run(self.model(system, "cuda"), system, device=torch.device("cuda"))
@@ -267,6 +299,41 @@ class _Check:
         for model_id in self.model_ids:
             for suffix in ("", "_simulation_model"):
                 shutil.rmtree(os.path.join("generated_files", "models", model_id + suffix), ignore_errors=True)
+
+
+class _HostData(TorchFunctionMode):
+    """Records every tensor made from host data on a device while it is
+    active: a call of :data:`MAKERS` whose data is not a tensor and which is
+    given a ``device`` (on a GPU, a copy from the host), by the innermost frame
+    outside torch and this module (``file:line in function``).  A tensor made
+    on the host without a device stays there: legal in a captured step."""
+
+    MAKERS = (torch.tensor, torch.as_tensor, torch.asarray)
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func in self.MAKERS:
+            data = args[0] if args else kwargs.get("data", kwargs.get("obj"))
+            # torch.as_tensor(data, dtype, device) also takes the device by position
+            device = kwargs.get("device", args[2] if func is torch.as_tensor and len(args) > 2 else None)
+            if device is not None and not isinstance(data, torch.Tensor):
+                self.calls.append(_caller())
+        return func(*args, **kwargs)
+
+
+def _caller() -> str:
+    """The innermost frame of the stack outside torch and this module."""
+    here = os.path.abspath(__file__)
+    torch_dir = os.path.dirname(os.path.abspath(torch.__file__))
+    for frame in reversed(traceback.extract_stack()[:-2]):
+        path = os.path.abspath(frame.filename)
+        if path != here and not path.startswith(torch_dir):
+            return f"{os.path.relpath(path)}:{frame.lineno} in {frame.name}"
+    return "unknown"
 
 
 def _constant(value, sid):
