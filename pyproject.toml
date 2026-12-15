@@ -59,6 +59,7 @@ dependencies = [
     "tqdm",
     "scipy",
     "numpy",
+    "numba",
     "prettytable",
     "rdflib",
     # brickschema 0.8.0 (2026-09) dropped its importlib-resources dependency but

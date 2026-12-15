@@ -19,12 +19,20 @@ samples say it.
 * :func:`fit_pi`: the best gains and direction for one (feedback, setpoint) pair.
 * :func:`fit_max_loop`: the best second loop on another feedback, about a
   constant setpoint, joined to a first loop's output by max.
+
+The loop law is a recursion over the samples, so it is compiled (numba): a
+plain Python loop over a building's two years of 10-minute samples took about
+3 s per candidate pair, most of a translation's time.  The gain search scores
+each gain pair as it runs (:func:`_pi_rmse`), the gain pairs in parallel, and
+keeps no command per sample.  The commands are those of the law written with
+numpy arrays to the last bit; an RMSE, summed sample by sample, to rounding.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Optional
 
+import numba
 import numpy as np
 
 #: Proportional gains as multiples of one over the error's spread: a gain of
@@ -74,29 +82,78 @@ def _filled(x: np.ndarray) -> np.ndarray:
     return x
 
 
+def _gains(kp, Ti, h):
+    """``(kp, ki)`` as float arrays: ``ki = kp h / Ti``, 0 for the proportional loop (``Ti = inf``)."""
+    kp = np.asarray(kp, dtype=np.float64).reshape(-1)
+    Ti = np.asarray(Ti, dtype=np.float64).reshape(-1)
+    ki = np.where(np.isfinite(Ti), kp * h / np.where(np.isfinite(Ti), Ti, 1.0), 0.0)
+    return np.ascontiguousarray(kp), np.ascontiguousarray(ki)
+
+
+@numba.njit(cache=True)
+def _pi_step(integral, p, c, e, lower, upper):
+    """One sample of the law: the integral after conditional integration and the clipped command."""
+    integral = min(max(integral + c * e, min(integral, lower - p)), max(integral, upper - p))
+    return integral, min(max(p + integral, lower), upper)
+
+
+@numba.njit(parallel=True, cache=True)
+def _pi_outputs(e, kp, ki, lower, upper):
+    n_t, n_g = e.shape[0], kp.shape[0]
+    out = np.empty((n_t, n_g))
+    for j in numba.prange(n_g):
+        integral = 0.0
+        for t in range(n_t):
+            integral, command = _pi_step(integral, kp[j] * e[t], ki[j], e[t], lower, upper)
+            out[t, j] = command
+    return out
+
+
 def pi_outputs(e: np.ndarray, kp: np.ndarray, Ti: np.ndarray, h: float, lower: float = 0.0, upper: float = 1.0) -> np.ndarray:
     """The command of the positional PI with conditional integration
     (:class:`PIDControllerSystem` with ``Td = 0``) over the error ``e``
     ``(n_t,)``, for every gain pair ``(kp[j], Ti[j])``: ``(n_t, n_gains)``.
     The integral starts at zero; ``Ti = inf`` is the proportional loop."""
-    kp = np.asarray(kp, dtype=np.float64).reshape(-1)
-    Ti = np.asarray(Ti, dtype=np.float64).reshape(-1)
-    ki = np.where(np.isfinite(Ti), kp * h / np.where(np.isfinite(Ti), Ti, 1.0), 0.0)
-    integral = np.zeros(kp.size)
-    out = np.empty((e.size, kp.size))
-    for t in range(e.size):
-        p = kp * e[t]
-        integral = np.minimum(
-            np.maximum(integral + ki * e[t], np.minimum(integral, lower - p)),
-            np.maximum(integral, upper - p),
-        )
-        out[t] = np.clip(p + integral, lower, upper)
-    return out
+    kp, ki = _gains(kp, Ti, h)
+    e = np.ascontiguousarray(np.asarray(e, dtype=np.float64).reshape(-1))
+    return _pi_outputs(e, kp, ki, float(lower), float(upper))
 
 
-def _score(u, predicted, scored):
-    residual = predicted[scored] - u[scored, None]
-    return np.sqrt(np.mean(residual**2, axis=0))
+@numba.njit(parallel=True, cache=True)
+def _pi_rmse(e, kp, ki, lower, upper, u, scored, gate, has_gate, park, base, has_base):
+    """Per gain pair: the RMSE over the ``scored`` samples of the loop's command (joined by max to ``base`` where
+    ``has_base``, ``park`` where ``has_gate`` and the gate is off) against ``u``; nothing per sample is kept."""
+    n_t, n_g = e.shape[0], kp.shape[0]
+    n = 0
+    for t in range(n_t):
+        if scored[t]:
+            n += 1
+    rmse = np.empty(n_g)
+    for j in numba.prange(n_g):
+        integral, sse = 0.0, 0.0
+        for t in range(n_t):
+            integral, out = _pi_step(integral, kp[j] * e[t], ki[j], e[t], lower, upper)
+            if has_base:
+                out = max(out, base[t])
+            if has_gate and not gate[t]:
+                out = park
+            if scored[t]:
+                d = out - u[t]
+                sse += d * d
+        rmse[j] = np.sqrt(sse / n)
+    return rmse
+
+
+def _rmse(u, e, kp, Ti, h, *, gate, park, lower, upper, base, scored):
+    """Per gain pair ``(kp[j], Ti[j])``: the RMSE of the gated loop on the error ``e`` against ``u`` (:func:`_pi_rmse`)."""
+    kp, ki = _gains(kp, Ti, h)
+    e = np.ascontiguousarray(np.asarray(e, dtype=np.float64).reshape(-1))
+    has_gate, has_base = gate is not None, base is not None
+    return _pi_rmse(
+        e, kp, ki, float(lower), float(upper), np.ascontiguousarray(u, dtype=np.float64),
+        np.ascontiguousarray(scored, dtype=np.bool_), np.ascontiguousarray(gate if has_gate else np.ones(1, np.bool_)),
+        has_gate, float(park), np.ascontiguousarray(base if has_base else np.zeros(1), dtype=np.float64), has_base,
+    )
 
 
 def _predict(outputs, gate, park, base):
@@ -121,10 +178,11 @@ def _search(u, errors, h, *, gate, park, lower, upper, base, scored, spread):
     setpoint), every column run with every gain pair."""
     kappa, Ti = np.meshgrid(KAPPA_GRID, TI_GRID, indexing="ij")
     kappa, Ti = kappa.ravel(), Ti.ravel()
+    kw = dict(gate=gate, park=park, lower=lower, upper=upper, base=base, scored=scored)
     best = (np.inf, None)
     for k in range(errors.shape[1]):
         kp = kappa / spread
-        rmse = _score(u, _predict(pi_outputs(errors[:, k], kp, Ti, h, lower, upper), gate, park, base), scored)
+        rmse = _rmse(u, errors[:, k], kp, Ti, h, **kw)
         j = int(np.argmin(rmse))
         if rmse[j] < best[0]:
             best = (float(rmse[j]), (k, float(kp[j]), float(Ti[j])))
@@ -135,7 +193,7 @@ def _search(u, errors, h, *, gate, park, lower, upper, base, scored, spread):
     kp_fine = kp0 * np.logspace(-0.3, 0.3, 7)
     Ti_fine = Ti0 * np.logspace(-0.5, 0.5, 7) if np.isfinite(Ti0) else np.array([np.inf, 3e7, 1e7])
     kp_f, Ti_f = (a.ravel() for a in np.meshgrid(kp_fine, Ti_fine, indexing="ij"))
-    rmse = _score(u, _predict(pi_outputs(errors[:, k], kp_f, Ti_f, h, lower, upper), gate, park, base), scored)
+    rmse = _rmse(u, errors[:, k], kp_f, Ti_f, h, **kw)
     j = int(np.argmin(rmse))
     if rmse[j] < best[0]:
         best = (float(rmse[j]), (k, float(kp_f[j]), float(Ti_f[j])))
