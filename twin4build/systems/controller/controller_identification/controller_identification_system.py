@@ -1,5 +1,6 @@
 # Standard library imports
 import datetime
+import re
 from twin4build.systems.saref4syst.system import System
 from typing import Any, Dict, List, Optional, Tuple, Type, Union
 from collections import Counter
@@ -587,6 +588,20 @@ class ControllerIdentificationSystem(core.System, nn.Module):
                             max_index = max(max_index, int(idx.max().item()))
         return max_index + 1 if found else None
 
+    #: The attributes :meth:`_build_components` makes, per actuator (and candidate).
+    _BUILT_NAMES = re.compile(
+        r"(candidate|beta|setpoint)_\d+_\d+"
+        r"|(alpha|beta|gamma|beta_b|gate|gamma_gate|alpha_gate|default_output)_\d+"
+    )
+
+    def _drop_built_components(self) -> None:
+        """Remove the candidates, weights and gates a previous build made (and
+        the state width cached from them)."""
+        names = set(vars(self)) | set(self._modules) | set(self._parameters) | set(self._buffers)
+        for name in sorted(n for n in names if self._BUILT_NAMES.fullmatch(n)):
+            delattr(self, name)
+        self.__dict__.pop("_state_size_cache", None)
+
     def _build_components(self) -> None:
         """Create candidate controllers and selection-weight parameters.
 
@@ -594,7 +609,14 @@ class ControllerIdentificationSystem(core.System, nn.Module):
         ``n_setpoints`` are both provided, or lazily from ``initialize()``
         after the translator has wired up connections (so the actual sizes
         can be read from :meth:`get_n_v_from_connections`).
+
+        A rebuild (another :attr:`candidate_structure`) first drops what the
+        previous build made: a candidate, weight or gate the new structure
+        has no slot for would otherwise stay an owned child, and
+        :meth:`collect_states` would carry a candidate's state that
+        ``initialize`` never sets.
         """
+        self._drop_built_components()
         n_sensors = self.n_sensors
         n_setpoints = self.n_setpoints
         n_on_off_signals = self.n_on_off_signals
