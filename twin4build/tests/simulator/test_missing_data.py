@@ -217,6 +217,66 @@ class TestSensorsAndScoring(unittest.TestCase):
         self.assertFalse(frames[reached[0]]["scored"].to_numpy()[GAP.start:GAP.stop].any())
 
 
+class TestAnOutdoorFeedsFill(unittest.TestCase):
+    """10 Dec 2026: a declared fill on a feed of the outdoor environment (a
+    ten-day gap in the weather's irradiation) leaves what that feed reaches
+    unscored, as an input sensor's fill does; another feed of the same
+    weather, read without a gap, unscores nothing."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.data = truth()
+
+    def _model(self, model_id):
+        model = build(n_pairs=3, model_id=model_id)
+        for k in range(3):
+            sensor = tb.SensorSystem(id=f"T{k}", source=DataFrameSource(frame(self.data[k] - OFFSETS[k], START)), uuid=f"ROOM{k}_T")
+            model.add_connection(model.components[f"Zone{k}"], sensor, "indoorTemperature", "measuredValue")
+        sun = frame([100.0] * (N + 6), START)
+        weather = tb.OutdoorEnvironmentSystem(
+            id="weather",
+            outdoorTemperature_source=DataFrameSource(frame([5.0] * (N + 6), START)),
+            globalIrradiation_source=DataFrameSource(sun.drop(sun.index[GAP]), dt_limit=3600, fill="linear"),
+        )
+        zone0, zone2 = model.components["Zone0"], model.components["Zone2"]
+        model.remove_connection(model.components["Outdoor"], zone0, "scheduleValue", "outdoorTemperature")
+        model.add_connection(weather, zone0, "outdoorTemperature", "outdoorTemperature")
+        model.remove_connection(model.components["Zero"], zone2, "scheduleValue", "globalIrradiation")
+        model.add_connection(weather, zone2, "globalIrradiation", "globalIrradiation")
+        model.load(draw_semantic_model=False, draw_simulation_model=False)
+        return model
+
+    def test_what_an_outdoor_feeds_fill_reaches_is_not_scored(self):
+        model = self._model("missing_outdoor")
+        simulator = simulate(model)
+        feeds = model.components["weather"].filled_feeds
+        self.assertEqual(sorted(feeds), ["globalIrradiation"])
+        filled = feeds["globalIrradiation"][0]
+        self.assertEqual(np.flatnonzero(filled).tolist(), list(range(GAP.start, GAP.stop)))
+        self.assertEqual(sorted(filled_downstream(model)), ["T2"])  # Zone0 reads the unfilled temperature feed only
+        frames = simulator.measurement_frames()
+        np.testing.assert_array_equal(frames["T2"]["scored"].to_numpy(), ~filled[:N])
+        self.assertTrue(frames["T0"]["scored"].all() and frames["T1"]["scored"].all())
+        self.assertEqual(list(simulator.measurement_errors()["n"]), [N, N, N - int(filled.sum())])
+
+    def test_a_fill_reach_limits_what_an_outdoor_feed_unscores(self):
+        model = self._model("missing_outdoor_reach")
+        model.components["weather"].fill_reach = set()
+        simulate(model)
+        self.assertEqual(filled_downstream(model), {})
+
+    def test_a_batched_model_finds_the_same_for_an_outdoor_feed(self):
+        source = self._model("missing_outdoor_batched")
+        batched = source.batch_components()
+        batched.load(draw_semantic_model=False, draw_simulation_model=False)
+        simulator = simulate(batched)
+        reached = sorted(filled_downstream(batched))
+        self.assertEqual(len(reached), 1)
+        sensor = batched.components[reached[0]]
+        self.assertEqual(getattr(sensor, "_source_component_ids", (sensor.id,))[0], "T2")
+        self.assertFalse(simulator.measurement_frames()[reached[0]]["scored"].to_numpy()[GAP.start:GAP.stop].any())
+
+
 class _RowsOfTheSpan(DataFrameSource):
     """A frame read as the database is read: only the rows of the window's
     span are fetched, so a point without a row in it gives an empty frame."""
