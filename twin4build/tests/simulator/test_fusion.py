@@ -311,6 +311,62 @@ class TestFusionStability(unittest.TestCase):
         self.assertLess(float((res["t_b"] - res["t_w"]).abs().max()), 0.5)
 
 
+class TestFusionSlotlessVector(unittest.TestCase):
+    """A member's Vector input no connection fills (a zone without a modelled
+    supply terminal) is the sum of no slots: zero, as the member's own forward
+    sums it, also where the caller passes only the connected inputs (the
+    functional step skips an unconnected vector port)."""
+
+    @staticmethod
+    def build():
+        """Two rooms (the composite room, whose supply is a Vector of its
+        branches) coupled by a wall; room B has no supply branch."""
+        model = tb.Model(id="fusion_slotless")
+
+        def room(room_id):
+            return tb.BuildingSpaceSystem(
+                id=room_id,
+                thermal=dict(C_air=1e6, C_wall=5e6, R_out=0.01, R_in=0.01, f_wall=0.0, f_air=0.0, Q_occ_gain=100.0),
+                mass=dict(V=100.0),
+            )
+
+        def constant(value, schedule_id):
+            return tb.ScheduleSystem(weekday_ruleset={"ruleset_default_value": value}, id=schedule_id)
+
+        room_a, room_b = room("ZoneA"), room("ZoneB")
+        wall = tb.WallSystem(C=2e5, R_a=0.02, R_b=0.02, id="PartitionWall")
+        outdoor, zero, supply_t = constant(5.0, "Outdoor"), constant(0.0, "Zero"), constant(20.0, "SupplyAirTemp")
+        for r in (room_a, room_b):
+            model.add_connection(outdoor, r, "scheduleValue", "outdoorTemperature")
+            model.add_connection(supply_t, r, "scheduleValue", "supplyAirTemperature")
+            for port in ("globalIrradiation", "numberOfPeople", "heatGain"):
+                model.add_connection(zero, r, "scheduleValue", port)
+        model.add_connection(zero, room_a, "scheduleValue", "supplyAirFlowRate", input_port_index=0)
+        model.add_connection(room_a, wall, "indoorTemperature", "temperatureA")
+        model.add_connection(room_b, wall, "indoorTemperature", "temperatureB")
+        model.add_connection(wall, room_a, "heatFlowRateA", "wallHeatGain", input_port_index=0)
+        model.add_connection(wall, room_b, "heatFlowRateB", "wallHeatGain", input_port_index=0)
+        model.load(draw_semantic_model=False, draw_simulation_model=False, enable_fusion=True)
+        return model
+
+    def test_an_unconnected_vector_input_is_zero(self):
+        model = self.build()
+        simulate(model, 1, 600)
+        fused = next(iter(model.simulation_model._fused_components.values()))
+        name = "ZoneB.supplyAirFlowRate"
+        self.assertIn(name, fused._ext_names)
+        self.assertEqual(int(fused.input[name].n_v), 0)
+        state = fused.get_state()
+        inputs = {n: port.get() for n, port in fused.input.items()}
+        params = fused.full_params(fused._forward_params(), 600.0)
+        with_it, _ = fused.forward(state, inputs, params, 600.0)
+        without, _ = fused.forward(state, {n: v for n, v in inputs.items() if n != name}, params, 600.0)
+        torch.testing.assert_close(without, with_it)
+        # a connected required input is still required
+        with self.assertRaises(KeyError):
+            fused.forward(state, {n: v for n, v in inputs.items() if n != "ZoneA.supplyAirFlowRate"}, params, 600.0)
+
+
 class TestFusionStructuralSupport(unittest.TestCase):
     """Static matrix support must be safe at every parameter iterate."""
 

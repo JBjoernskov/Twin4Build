@@ -124,6 +124,12 @@ def _module_key(component_id: str) -> str:
     return key
 
 
+def _slotless(port) -> bool:
+    """A Vector input no connection fills (``n_v == 0``): the sum of its
+    slots is zero."""
+    return isinstance(port, tps.Vector) and int(getattr(port, "n_v", 0) or 0) == 0
+
+
 class _ConnectionPointView:
     """Receiver-side view of a member's connection point, re-keyed to the
     fused component's namespaced port name.
@@ -816,10 +822,18 @@ class FusedStateSpaceSystem(core.System, nn.Module):
         # port without a transfer node) still owns a joint-u column, but the
         # caller only passes connected inputs.  Its coefficients are zero in
         # that case (the member routes the term to its default slot), so a
-        # zero column stands in.  A missing required input is an error.
+        # zero column stands in.  So does a Vector input no connection fills
+        # (``n_v == 0``, a zone without a modelled supply terminal): its
+        # column is the sum of no slots, as the member's own forward sums
+        # them, and the caller skips it.  A missing required input is an
+        # error.
         missing = [name for name in self._ext_names if name not in inputs]
         if missing:
-            required = [name for name in missing if not self._input[name].optional]
+            required = [
+                name
+                for name in missing
+                if not (self._input[name].optional or _slotless(self._input[name]))
+            ]
             if required:
                 raise KeyError(f"fused cluster {self.id}: missing input(s) {required}")
             ref = next(v for v in inputs.values() if v.dim() == n_lead)
