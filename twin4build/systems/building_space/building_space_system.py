@@ -112,7 +112,9 @@ class BuildingSpaceSystem(core.System):
     supplyAirTemperature = Input(doc="Supply air temperature [degC]")
     globalIrradiation = Input(doc="Solar irradiation [W/m2]")
     numberOfPeople = Input(doc="Number of occupants")
-    heatGain = Input(doc="Space heater heat input [W]")
+    heatGain = Input(
+        size="wired", doc="Heat input of the space heaters [W], one slot per heater (all of it into the air)"
+    )
     makeUpAirTemperature = Input(
         default=outdoorTemperature, doc="Temperature of the make-up air [degC]; unwired: outdoor air"
     )
