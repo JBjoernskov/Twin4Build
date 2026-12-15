@@ -17,6 +17,7 @@ from twin4build.systems.controller.controller_identification.controller_identifi
 )
 from twin4build.systems.controller.controller_identification.pi_loop_rewire import (
     _apply_playback,
+    _close_playback,
     _resolve_actuator_measurement,
 )
 from twin4build.systems.sensor.sensor_system import SensorSystem
@@ -87,6 +88,32 @@ class TestPlayback(unittest.TestCase):
         self.assertIs(_resolve_actuator_measurement(cits), command)
         self.assertEqual(_outgoing(command, "measuredValue"), [(cits, "actuatorMeasured")])
         self.assertEqual(_outgoing(cits, "inputSignal"), [])
+
+    def test_close_playback_puts_the_command_sensor_back_on_the_output(self):
+        model = tb.Model(id="test_cits_close_playback")
+        cits = ControllerIdentificationPISystem(id="cits", n_sensors=1, n_setpoints=1, n_on_off_signals=1)
+        command = SensorSystem(
+            id="cmd",
+            source=DataFrameSource(pd.DataFrame({"time": pd.date_range("2024-01-01", periods=3, freq="10min"), "value": [0.0, 0.5, 1.0]})),
+        )
+        setpoint = SensorSystem(
+            id="sp",
+            source=DataFrameSource(pd.DataFrame({"time": pd.date_range("2024-01-01", periods=3, freq="10min"), "value": [22.0] * 3})),
+        )
+        model.add_connection(setpoint, cits, "measuredValue", "setpointValue", input_port_index=0)
+        model.add_connection(cits, command, "inputSignal", "measuredValue", output_port_index=0)
+        _apply_playback(model.simulation_model, [cits])
+        cits.playback = False
+
+        self.assertEqual(_close_playback(model.simulation_model, [cits]), 1)
+
+        # the sensor reads the controller's output again (the computed command is recorded against its data) ...
+        self.assertEqual(_outgoing(cits, "inputSignal"), [(command, "measuredValue")])
+        self.assertEqual(_outgoing(command, "measuredValue"), [])
+        self.assertFalse(cits.playback)
+        # ... and a second pass finds nothing to close
+        self.assertEqual(_close_playback(model.simulation_model, [cits]), 0)
+        self.assertEqual(_outgoing(cits, "inputSignal"), [(command, "measuredValue")])
 
 
 _START = datetime.datetime(2024, 1, 1, tzinfo=datetime.timezone.utc)
@@ -159,6 +186,49 @@ class TestPlaybackInTheFunctionalEngine(unittest.TestCase):
                     results[mode] = _positions(model, dampers)
                 for mode, got in results.items():
                     torch.testing.assert_close(got, expected.to(got.dtype), msg=lambda m, mode=mode: f"{mode}: {m}")
+
+
+class TestClosingAnOpenedModel(unittest.TestCase):
+    """A model opened by ``rewire(mode="playback")`` (the physics stage's
+    graph) and rewired with ``mode="simulate"``: each loop that runs its law
+    again has its command sensor on its output, so the evaluation records the
+    computed command against the measured one; a loop whose command never
+    moved stays replayed."""
+
+    def test_simulate_closes_the_excited_loop_and_replays_the_flat_one(self):
+        model = tb.Model(id="test_cits_playback_closed_again")
+        series = {"moving": [0.1 + 0.05 * i for i in range(len(_TIMES))], "flat": [0.3] * len(_TIMES)}
+        loops = {}
+        for name, values in series.items():
+            cits = ControllerIdentificationPISystem(id=f"cits_{name}", n_sensors=1, n_setpoints=1, n_on_off_signals=1)
+            command = _sensor(f"cmd_{name}", values)
+            damper = tb.DamperSystem(id=f"damper_{name}", nominalAirFlowRate=0.1, a=1.0)
+            model.add_connection(_sensor(f"sp_{name}", [22.0] * len(_TIMES)), cits, "measuredValue", "setpointValue", input_port_index=0)
+            model.add_connection(
+                _sensor(f"room_{name}", [21.0 + 0.1 * i for i in range(len(_TIMES))]), cits, "measuredValue", "sensorValue",
+                input_port_index=0,
+            )
+            model.add_connection(_sensor(f"onoff_{name}", [1.0] * len(_TIMES)), cits, "measuredValue", "onOffSignal", input_port_index=0)
+            model.add_connection(cits, damper, "inputSignal", "damperPosition", output_port_index=0)
+            model.add_connection(cits, command, "inputSignal", "measuredValue", output_port_index=0)
+            model.add_connection(damper, Sink(id=f"sink_{name}"), "airFlowRate", "u", input_port_index=0)
+            loops[name] = (cits, command, damper)
+        model.rewire(start_time=[_START], end_time=[_END], step_size=600, mode="playback")
+        for cits, command, _ in loops.values():
+            self.assertTrue(cits.playback)
+            self.assertEqual(_outgoing(command, "measuredValue"), [(cits, "actuatorMeasured")])
+
+        model.rewire(start_time=[_START], end_time=[_END], step_size=600, mode="simulate")
+
+        cits, command, damper = loops["moving"]
+        self.assertFalse(cits.playback)
+        self.assertEqual(sorted(_outgoing(cits, "inputSignal"), key=lambda x: x[0].id),
+                         sorted([(command, "measuredValue"), (damper, "damperPosition")], key=lambda x: x[0].id))
+        self.assertEqual(_outgoing(command, "measuredValue"), [])
+        cits, command, damper = loops["flat"]
+        self.assertTrue(cits.playback)
+        self.assertEqual(_outgoing(command, "measuredValue"), [(cits, "actuatorMeasured")])
+        self.assertEqual(_outgoing(cits, "inputSignal"), [(damper, "damperPosition")])
 
 
 if __name__ == "__main__":
