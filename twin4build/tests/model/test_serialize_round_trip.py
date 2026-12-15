@@ -138,6 +138,44 @@ class TestSerializeRoundTrip(unittest.TestCase):
 
         torch.testing.assert_close(self._simulate(reloaded), reference)
 
+    def test_sized_bounds_survive(self):
+        """19 Nov 2026: a size quantity sized by the translation (``System.size_parameter``: bounds relative to its
+        size) reloaded with its class's absolute bounds -- the size was not saved, only the value. Every stage that
+        loads a saved model then fitted e.g. a room's volume within 10-1000 m3 instead of 0.5-2 x its own. The size
+        is the anchor: the fitted value moves, the bounds stay relative to the size."""
+        model, room, heater, outdoor = self._build()
+        heater.size_parameter("UA", 30.0)
+        room.size_parameter("mass.V", 120.0)
+        # the fit moves the values, not the bounds
+        model.simulation_model._write_parameters([37.5, 150.0], [heater, room], ["UA", "mass.V"], overwrite=True)
+        ua_lo, ua_hi = heater.parameter["UA"]["relative"]
+        v_lo, v_hi = room.mass.parameter["V"]["relative"]
+        model.serialize()
+        path, _ = model._simulation_model._semantic_model.get_dir(filename="instance_graph.ttl")
+        model_id = self.MODEL_ID + "_sized"
+        try:
+            reloaded = tb.Model(id=model_id)
+            reloaded.load(filename=path)
+            heater2, room2 = reloaded.components["heater"], reloaded.components["room"]
+            self.assertAlmostEqual(float(heater2.UA.get().reshape(-1)[0]), 37.5, places=6)
+            self.assertAlmostEqual(float(room2.mass.V.get().reshape(-1)[0]), 150.0, places=6)
+            for owner, leaf, size, lo, hi in ((heater2, "UA", 30.0, ua_lo, ua_hi), (room2.mass, "V", 120.0, v_lo, v_hi)):
+                entry = owner.parameter[leaf]
+                self.assertTrue(entry.get("sized"), leaf)
+                self.assertAlmostEqual(float(entry["lb"]), lo * size, places=6)
+                self.assertAlmostEqual(float(entry["ub"]), hi * size, places=6)
+            bounds = {path: (lb, ub) for _, path, _, lb, ub in heater2.get_estimable_parameters()}
+            self.assertAlmostEqual(bounds["UA"][0], ua_lo * 30.0, places=6)
+            # and once more through the reloaded model's own files
+            reloaded.serialize()
+            path2, _ = reloaded._simulation_model._semantic_model.get_dir(filename="instance_graph.ttl")
+            third = tb.Model(id=model_id + "_again")
+            third.load(filename=path2)
+            self.assertAlmostEqual(float(third.components["room"].mass.parameter["V"]["ub"]), v_hi * 120.0, places=6)
+        finally:
+            for mid in (model_id, model_id + "_again"):
+                shutil.rmtree(os.path.join("generated_files", "models", mid), ignore_errors=True)
+
     def test_reloaded_model_serializes_to_a_file_that_loads(self):
         model, room, heater, outdoor = self._build()
         reference = self._simulate(model)

@@ -1956,6 +1956,12 @@ class Model:
             # relative bounds (System.size_parameter) hold for the meta only
             # when every instance was sized; the others keep the absolute ones
             stacked["sized"] = all(b.get("sized", False) for b in specs)
+            # each instance's size, as its bounds (the first instance's would stand for every slice)
+            if stacked["sized"] and all(b.get("size") is not None for b in specs):
+                sizes = [float(np.asarray(b["size"], dtype=float).reshape(-1)[0]) for b in specs]
+                stacked["size"] = sizes[0] if len(set(sizes)) == 1 else sizes
+            else:
+                stacked["size"] = None
         meta_owner.parameter = dict(meta_spec)
         meta_owner.parameter[leaf] = {**specs[0], **stacked}
 
