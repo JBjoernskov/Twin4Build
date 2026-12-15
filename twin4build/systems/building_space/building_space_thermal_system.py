@@ -34,13 +34,15 @@ class BuildingSpaceThermalSystem(core.System):
         Q_occ_gain: Heat gain per occupant [W]
         m_inf: Infiltration air flow [kg/s] (in a :class:`BuildingSpaceSystem`
             the CO2 model's ``mass.m_inf``: one flow for heat and CO2)
-        eta_inf: The share of the indoor-outdoor temperature difference the
-            space's outdoor air has recovered before it enters (0-1): the
-            infiltration and an outdoor make-up stream arrive at
-            ``T_o + eta_inf (T_i - T_o)``, so they carry ``1 - eta_inf`` of
-            their heat; their CO2 is unchanged.  0 (the default): outdoor air
-            at outdoor temperature.  For a space whose outdoor air passes warm
-            spaces first (an interior node).
+        eta_inf: The share of an outdoor make-up stream that is not new
+            outdoor air (0-1).  An extract in excess of the supply draws its
+            make-up through the envelope; where that air would have leaked
+            out of the space anyway, the extract only redirects it and it
+            costs no new heat.  The stream arrives at
+            ``T_o + eta_inf (T_i - T_o)`` and carries ``1 - eta_inf`` of its
+            heat; its CO2 is unchanged.  The infiltration is always new
+            outdoor air at outdoor temperature.  0 (the default): all of the
+            make-up is outdoor air.
 
     Mathematical Formulation
     ------------------------
@@ -59,9 +61,9 @@ class BuildingSpaceThermalSystem(core.System):
     through the envelope, balanced by room air leaving, the same flow the CO2
     model carries.  :math:`T_{mu}` is the make-up air's temperature: outdoor,
     unless ``makeUpAirTemperature`` is wired (a neighbouring zone's).  With
-    ``eta_inf`` (:math:`\eta`) the outdoor air arrives at
-    :math:`T_o + \eta (T_i - T_o)`: the infiltration term and an outdoor
-    make-up stream take the factor :math:`1 - \eta`.
+    ``eta_inf`` (:math:`\eta`) an outdoor make-up stream arrives at
+    :math:`T_o + \eta (T_i - T_o)`; the infiltration term carries its full
+    heat.
 
     *2. Exterior Wall Temperature:*
 
@@ -301,7 +303,7 @@ class BuildingSpaceThermalSystem(core.System):
                          doc="Ventilation effectiveness: the share of the supply that mixes with the room's air [-] "
                              "(in a room: mass.eps_vent, one share for heat and CO2)")
     eta_inf = Parameter(
-        0.0, lb=0.0, ub=1.0, doc="Share of the indoor-outdoor difference the outdoor air has recovered [-]"
+        0.0, lb=0.0, ub=1.0, doc="Share of an outdoor make-up stream that is not new outdoor air [-]"
     )
 
     @property
@@ -511,10 +513,10 @@ class BuildingSpaceThermalSystem(core.System):
         air_wall = 1 / (R_in * C_air)
         wall_air = 1 / (R_in * C_wall)
         wall_outdoor = 1 / (R_out * C_wall)
-        # The outdoor air's unrecovered share: it arrives at T_o + eta (T_i - T_o)
+        # An outdoor make-up stream's share that is new outdoor air: it arrives at T_o + eta (T_i - T_o)
         keep = 1 - p["eta_inf"]
-        # Infiltration: outdoor air in, room air out, at a constant flow.
-        air_outdoor = constants.CP_AIR * m_inf * keep / C_air
+        # Infiltration: outdoor air in, room air out, at a constant flow: new outdoor air, its full heat
+        air_outdoor = constants.CP_AIR * m_inf / C_air
         A = torch.stack(
             [
                 torch.stack([-air_wall - air_outdoor, air_wall], dim=-1),
