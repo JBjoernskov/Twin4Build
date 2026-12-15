@@ -1189,6 +1189,7 @@ class Estimator:
         # (shared groups collapsed); ``_parameter_names`` is flat (one entry per
         # component member).  Build labels aligned with theta for error messages.
         unique_labels = self._unique_theta_labels()
+        self._x0 = _snap_rounded_to_bounds(self._x0, self._lb, self._ub)
         below = self._x0 < self._lb
         if np.any(below):
             i = int(np.flatnonzero(below)[0])
@@ -4041,6 +4042,33 @@ _CONTINUITY_KEYS = {
     "continuity_gaps": "gaps",
 }
 INITIAL_STATE_OPTIONS = frozenset(_CONTINUITY_KEYS)
+
+#: How far outside a bound, relative to the bound, a start value may be and still be taken as the bound: a few
+#: float32 rounding steps.  A model whose parameters are float32 hands back a value fitted onto a float64 bound
+#: rounded to the nearest float32, which can lie just outside it.
+_ROUNDING_SLACK = 4.0 * float(np.finfo(np.float32).eps)
+
+
+def _snap_rounded_to_bounds(x0, lb, ub):
+    """``x0`` with every entry outside its bound by float32 rounding only (at most :data:`_ROUNDING_SLACK` times the
+    bound's size) set to the bound; an entry further outside is left for the bound check to refuse."""
+    x0 = np.asarray(x0, dtype=np.float64)
+    lb = np.asarray(lb, dtype=np.float64)
+    ub = np.asarray(ub, dtype=np.float64)
+    with np.errstate(invalid="ignore"):
+        low = (x0 < lb) & (lb - x0 <= _ROUNDING_SLACK * np.abs(lb))
+        high = (x0 > ub) & (x0 - ub <= _ROUNDING_SLACK * np.abs(ub))
+    if not np.any(low | high):
+        return x0
+    gap = float(np.max(np.where(low, lb - x0, np.where(high, x0 - ub, 0.0))))
+    LOGGER.warning(
+        "%d start values set to their lower bound and %d to their upper bound: outside them by rounding only "
+        "(at most %.3g)",
+        int(low.sum()),
+        int(high.sum()),
+        gap,
+    )
+    return np.where(low, lb, np.where(high, ub, x0))
 
 
 def _initial_state_config(transcription, options, start_time, end_time):
