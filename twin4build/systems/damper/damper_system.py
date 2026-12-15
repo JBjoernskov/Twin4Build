@@ -67,6 +67,14 @@ class DamperSystem(core.System):
     the closed damper: a leakage or the minimum flow a VAV box keeps when
     positive, a dead band when negative.
 
+    The closed flow can instead be given as a fraction of the nominal flow,
+    ``phi0 = (a + c) / nominal`` (``DamperSystem(phi0=0.2)``): then ``c`` is
+    derived, ``c = phi0 nominal - a``, and a given ``c`` is not used.  A fit
+    of ``a`` and ``c`` moves the small closed flow as the difference of two
+    large numbers, so the pair is badly conditioned (the curvature's
+    strongest directions are each damper's ``(a, c)``); ``phi0`` is the closed
+    flow itself, and ``a`` then shapes the curve between the two ends.
+
     Implementation Details:
        - The model assumes ideal damper behavior (no hysteresis or deadband)
        - Parallel dampers are copies along the first dimension, not slots of a
@@ -92,15 +100,19 @@ class DamperSystem(core.System):
     )
     a = Parameter(1.0, lb=0.1, ub=5.0, scaling="log", doc="Shape of the characteristic [-]")
     c = Parameter(None, lb=-5.0, ub=1.0, doc="Offset of the characteristic [kg/s]; absent: tied to -a")
+    phi0 = Parameter(
+        None, lb=-0.2, ub=1.2, doc="Closed-damper flow over the nominal flow [-]; given: c = phi0 nominal - a"
+    )
     exhaustFlowRatio = Parameter(1.0, lb=0.3, ub=1.5, doc="The terminal's exhaust over its supply flow [-]")
 
-    #: What each output depends on (:mod:`twin4build.model.signal_dependencies`); ``c`` counts once given, the
-    #: union of the two configurations.  Stateless.
+    #: What each output depends on (:mod:`twin4build.model.signal_dependencies`); ``c`` and ``phi0`` count once
+    #: given, the union of the configurations.  Stateless.
     OUTPUT_DEPENDENCIES = {
         "damperPosition": {"inputs": ("damperPosition",)},
-        "airFlowRate": {"inputs": ("damperPosition", "fanSpeed"), "parameters": ("nominalAirFlowRate", "a", "c")},
+        "airFlowRate": {"inputs": ("damperPosition", "fanSpeed"),
+                        "parameters": ("nominalAirFlowRate", "a", "c", "phi0")},
         "exhaustAirFlowRate": {"inputs": ("damperPosition", "fanSpeed"),
-                               "parameters": ("nominalAirFlowRate", "a", "c", "exhaustFlowRatio")},
+                               "parameters": ("nominalAirFlowRate", "a", "c", "phi0", "exhaustFlowRatio")},
     }
 
     #: Fan speed (0-1) above which the fan is fully "on" for the branch flow.
@@ -114,8 +126,11 @@ class DamperSystem(core.System):
         return torch.clamp(speed / cls.FAN_ON_SPEED, 0.0, 1.0)
 
     def derive(self, p, step_size):
-        """Without ``c`` the damper is tied: ``c = -a`` (a closed damper
-        passes nothing)."""
+        """Given ``phi0``, ``c = phi0 nominal - a`` (the closed flow as a
+        fraction of the nominal flow).  Otherwise, without ``c`` the damper is
+        tied: ``c = -a`` (a closed damper passes nothing)."""
+        if "phi0" in p:
+            return {"c": p["phi0"] * p["nominalAirFlowRate"] - p["a"]}
         return {} if "c" in p else {"c": -p["a"]}
 
     def forward(self, x, inputs, p, step_size):
@@ -140,7 +155,11 @@ class DamperSystem(core.System):
         so ``b`` stays finite.  Shared with ``OccupancySystem``."""
         c = -a if c is None else c
         b = torch.log(torch.clamp(nominal - c, min=1e-9) / a)
-        return torch.clamp(a * torch.exp(b * position) + c, min=0.0)
+        flow = a * torch.exp(b * position) + c
+        # At zero flow the kink takes the open side's slope on every torch version: torch.clamp's gradient
+        # exactly at its bound is 1 on torch 2.11 and 0 on 2.14, and a damper closed at a closed flow of
+        # zero (phi0 = 0) would give phi0 no gradient on the newer one.
+        return torch.where(flow >= 0.0, flow, torch.zeros_like(flow))
 
 
 # Deprecated aliases (removed in twin4build 2.1)
