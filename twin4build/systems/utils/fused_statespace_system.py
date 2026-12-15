@@ -90,7 +90,11 @@ outletWaterTemperature)`` is bilinear -- is declared by its unit with
 (``SS_DERIVED_INPUT_PORTS``) and its output rows at the end of the joint
 step (``SS_DERIVED_ROW_PORTS``).  The member's own ``forward`` calls the same
 hook, so fused and unfused agree by construction.  A derived output cannot
-couple members: only output rows are eliminated.
+couple members: only output rows are eliminated.  A unit whose derived output
+reads parameters names them in ``SS_DERIVED_PARAM_NAMES``; the hook then gets
+a third argument, ``{name: value}``, resolved as the matrices' parameters are
+(:meth:`FusedStateSpaceSystem._unit_params`: estimated values with their
+gradient, a shared parameter by its source).
 """
 
 # Standard library imports
@@ -491,7 +495,8 @@ class FusedStateSpaceSystem(core.System, nn.Module):
                     f"{type(unit).__name__} derives outputs from {port!r}, "
                     "which is not one of its output rows"
                 )
-            self._derived_outputs.append((m.id, derived_outputs, in_ports, row_ports, out_ports))
+            param_names = tuple(getattr(unit, "SS_DERIVED_PARAM_NAMES", ()))
+            self._derived_outputs.append((m.id, derived_outputs, in_ports, row_ports, out_ports, entry, param_names))
 
         # Bilinear inputs must be external.  Validate this structural rule once
         # from the declared support instead of asserting inside every traced
@@ -538,7 +543,7 @@ class FusedStateSpaceSystem(core.System, nn.Module):
         # derived output; one that is neither would keep its initial value.
         published = set(self._out_names) | {
             f"{member_id}.{port}"
-            for (member_id, _, _, _, out_ports) in self._derived_outputs
+            for (member_id, _, _, _, out_ports, _, _) in self._derived_outputs
             for port in out_ports
         }
         unpublished = sorted(set(self._output) - published)
@@ -863,11 +868,15 @@ class FusedStateSpaceSystem(core.System, nn.Module):
         outputs = {name: y[..., p] for p, name in enumerate(self._out_names)}
         # Derived outputs read the ports' values, not the transformed matrix
         # columns (a zone's imbalance needs its exhaust, not its make-up flow).
-        for member_id, derived_outputs, in_ports, row_ports, out_ports in self._derived_outputs:
-            derived = derived_outputs(
+        for member_id, derived_outputs, in_ports, row_ports, out_ports, entry, param_names in self._derived_outputs:
+            args = (
                 {port: port_values[f"{member_id}.{port}"] for port in in_ports},
                 {port: outputs[f"{member_id}.{port}"] for port in row_ports},
             )
+            if param_names:  # a derived output that reads parameters (a zone's extract temperature: eps_vent)
+                unit_params = self._unit_params(entry, params)
+                args = args + ({name: unit_params[name] for name in param_names},)
+            derived = derived_outputs(*args)
             for port in out_ports:
                 outputs[f"{member_id}.{port}"] = derived[port]
         return x_next, outputs
